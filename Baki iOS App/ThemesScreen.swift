@@ -236,7 +236,7 @@ struct ThemesScreen: View {
                     Button {
                         selectedSubjectID = subject.id
                     } label: {
-                        subjectRow(subject, showsDisclosure: false)
+                        subjectRow(subject)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -251,7 +251,7 @@ struct ThemesScreen: View {
         .groupedList()
     }
 
-    private func subjectRow(_ subject: SubjectInfo, showsDisclosure: Bool = true) -> some View {
+    private func subjectRow(_ subject: SubjectInfo) -> some View {
         HStack(spacing: 12) {
             SubjectAbbrevBadge(text: subject.displayAbbrev)
 
@@ -269,31 +269,30 @@ struct ThemesScreen: View {
             }
 
             Spacer(minLength: 8)
-
-            if showsDisclosure {
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-            }
         }
         .padding(.vertical, 2)
     }
 
     private func load() async {
         isLoading = true
-        defer {
-            isLoading = false
-            loaded = true
-        }
+        defer { isLoading = false }
 
         do {
             let fetched = try await BakiClient.shared.fetchSubjects()
+            guard !Task.isCancelled else { return }
             subjects = fetched.sorted {
                 $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
             }
             loadFailed = false
+            loaded = true
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             if subjects.isEmpty { loadFailed = true }
+            loaded = true
         }
     }
 }
@@ -315,14 +314,30 @@ struct SubjectThemesDetailScreen: View {
         return name.isEmpty ? subject.displayName : name
     }
 
-    private var displayedThemes: [SubjectTheme] {
+    private struct IdentifiedTheme: Identifiable {
+        let id: String
+        let theme: SubjectTheme
+    }
+
+    private var displayedThemes: [IdentifiedTheme] {
         let sorted = ThemesFormat.sortedThemes(themes, order: sortOrder)
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return sorted }
-        return sorted.filter {
-            $0.theme.localizedCaseInsensitiveContains(query)
-            || $0.note.localizedCaseInsensitiveContains(query)
-            || $0.lessonLabel.localizedCaseInsensitiveContains(query)
+        let filtered: [SubjectTheme]
+        if query.isEmpty {
+            filtered = sorted
+        } else {
+            filtered = sorted.filter {
+                $0.theme.localizedCaseInsensitiveContains(query)
+                || $0.note.localizedCaseInsensitiveContains(query)
+                || $0.lessonLabel.localizedCaseInsensitiveContains(query)
+            }
+        }
+        var seenCounts: [String: Int] = [:]
+        return filtered.map { item in
+            let base = "\(item.date)|\(item.hourCaption)|\(item.lessonLabel)|\(item.theme)|\(item.note)"
+            let count = seenCounts[base, default: 0]
+            seenCounts[base] = count + 1
+            return IdentifiedTheme(id: "\(base)#\(count)", theme: item)
         }
     }
 
@@ -373,8 +388,8 @@ struct SubjectThemesDetailScreen: View {
                     }
 
                     Section {
-                        ForEach(Array(displayedThemes.enumerated()), id: \.offset) { _, item in
-                            SubjectThemeRow(item: item)
+                        ForEach(displayedThemes) { entry in
+                            SubjectThemeRow(item: entry.theme)
                         }
                     } header: {
                         Text("Probrané učivo (\(displayedThemes.count))")
@@ -419,18 +434,23 @@ struct SubjectThemesDetailScreen: View {
 
     private func load() async {
         isLoading = true
-        defer {
-            isLoading = false
-            loaded = true
-        }
+        defer { isLoading = false }
 
         do {
             let response = try await BakiClient.shared.fetchSubjectThemes(subjectId: subject.subjectID)
+            guard !Task.isCancelled else { return }
             resolvedSubject = response.subject
             themes = response.themes
             loadFailed = false
+            loaded = true
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             if themes.isEmpty { loadFailed = true }
+            loaded = true
         }
     }
 }

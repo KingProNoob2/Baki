@@ -80,6 +80,7 @@ struct CredentialStorage {
     }
 
     static func signOut() {
+        BakiClient.shared.resetSession()
         clear()
         NotificationCenter.default.post(name: .bakiDidSignOut, object: nil)
     }
@@ -130,7 +131,11 @@ final class BakiClient {
             base.removeLast()
         }
 
-        guard let url = URL(string: base + "/api/login") else {
+        guard let parsed = URL(string: base),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              !(parsed.host?.isEmpty ?? true),
+              let url = URL(string: base + "/api/login") else {
             throw APIError.invalidURL
         }
 
@@ -167,6 +172,7 @@ final class BakiClient {
             )
         }
 
+        resetSession()
         CredentialStorage.baseURL = base
         CredentialStorage.bearer = accessToken
         CredentialStorage.refreshToken = refreshToken
@@ -181,7 +187,14 @@ final class BakiClient {
         }
     }
 
+    private(set) var sessionGeneration: Int = 0
     private var refreshTask: Task<Bool, Never>?
+
+    func resetSession() {
+        sessionGeneration &+= 1
+        refreshTask?.cancel()
+        refreshTask = nil
+    }
 
     func ensureFreshSession() async {
         guard CredentialStorage.hasValidSession else { return }
@@ -199,20 +212,29 @@ final class BakiClient {
     }
 
     func refreshSession(failingToken: String? = nil) async -> Bool {
+        if Task.isCancelled { return false }
         if let refreshTask {
             return await refreshTask.value
         }
         if let failingToken, !CredentialStorage.bearer.isEmpty, CredentialStorage.bearer != failingToken {
             return true
         }
-        let task = Task { await performRefresh() }
+        let generation = sessionGeneration
+        let task = Task { await performRefresh(generation: generation) }
         refreshTask = task
-        let result = await task.value
-        refreshTask = nil
-        return result
+        defer {
+            if refreshTask == task {
+                refreshTask = nil
+            }
+        }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
-    private func performRefresh() async -> Bool {
+    private func performRefresh(generation: Int) async -> Bool {
         let base = CredentialStorage.baseURL
         let refreshToken = CredentialStorage.refreshToken
         guard !base.isEmpty, !refreshToken.isEmpty,
@@ -233,10 +255,17 @@ final class BakiClient {
 
         do {
             let (data, response) = try await session.data(for: request)
+            guard !Task.isCancelled, sessionGeneration == generation else {
+                return false
+            }
             guard let http = response as? HTTPURLResponse else {
                 return false
             }
             if http.statusCode == 400 || http.statusCode == 401 {
+                let latestRefresh = CredentialStorage.refreshToken
+                if !latestRefresh.isEmpty && latestRefresh != refreshToken {
+                    return !CredentialStorage.bearer.isEmpty
+                }
                 CredentialStorage.signOut()
                 return false
             }
@@ -258,11 +287,15 @@ final class BakiClient {
     }
 
     func fetchTimetable(date: Date? = nil, updatesCache: Bool = true) async throws -> TimetableResponse {
+        let generation = sessionGeneration
         let dateStr = BakiDate.string(from: date ?? Date())
         let path = "/api/3/timetable/actual?date=\(dateStr)"
         let data = try await performAuthorizedRequest(path: path, method: "GET")
 
         let response = try JSONDecoder().decode(TimetableResponse.self, from: data)
+        guard sessionGeneration == generation, CredentialStorage.hasValidSession else {
+            throw CancellationError()
+        }
 
         if updatesCache {
             CredentialStorage.cacheTimetable(data)
@@ -315,8 +348,14 @@ final class BakiClient {
     }
 
     private func performAuthorizedRequest(path: String, method: String) async throws -> Data {
+        let generation = sessionGeneration
         let base = CredentialStorage.baseURL
-        guard let url = URL(string: base + path) else {
+        guard !base.isEmpty,
+              let parsedBase = URL(string: base),
+              let scheme = parsedBase.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              !(parsedBase.host?.isEmpty ?? true),
+              let url = URL(string: base + path) else {
             throw APIError.invalidURL
         }
 
@@ -326,8 +365,14 @@ final class BakiClient {
         request.setValue("Bearer \(initialBearer)", forHTTPHeaderField: "Authorization")
 
         let (data, response) = try await session.data(for: request)
+        guard sessionGeneration == generation else {
+            throw CancellationError()
+        }
         if let http = response as? HTTPURLResponse, http.statusCode == 401 {
             let refreshed = await refreshSession(failingToken: initialBearer)
+            guard sessionGeneration == generation else {
+                throw CancellationError()
+            }
             guard refreshed else {
                 throw APIError.unauthorized
             }
@@ -335,6 +380,9 @@ final class BakiClient {
             retryRequest.httpMethod = method
             retryRequest.setValue("Bearer \(CredentialStorage.bearer)", forHTTPHeaderField: "Authorization")
             let (retryData, retryResponse) = try await session.data(for: retryRequest)
+            guard sessionGeneration == generation else {
+                throw CancellationError()
+            }
             return try validated(retryData, retryResponse)
         }
 
@@ -544,6 +592,7 @@ final class PhoneLinkManager: NSObject, WCSessionDelegate {
     static let shared = PhoneLinkManager()
 
     private var currentActivity: NSUserActivity?
+    private var pendingPayload: [String: String]?
 
     override init() {
         super.init()
@@ -555,6 +604,10 @@ final class PhoneLinkManager: NSObject, WCSessionDelegate {
     }
 
     func openOnPhone(_ url: URL) {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return
+        }
+
         stopHandoff()
 
         let activity = NSUserActivity(activityType: NSUserActivityTypeBrowsingWeb)
@@ -568,20 +621,40 @@ final class PhoneLinkManager: NSObject, WCSessionDelegate {
 
         if WCSession.isSupported() {
             let session = WCSession.default
-            if session.activationState != .activated {
-                session.activate()
-            }
-            let payload: [String: Any] = [
+            let payload: [String: String] = [
                 "action": "openURL",
                 "url": url.absoluteString
             ]
-            if session.isReachable {
-                session.sendMessage(payload, replyHandler: nil) { [weak session] _ in
-                    session?.transferUserInfo(payload)
-                }
-            } else if session.activationState == .activated {
-                session.transferUserInfo(payload)
+            if session.activationState != .activated {
+                pendingPayload = payload
+                session.activate()
+                return
             }
+            pendingPayload = nil
+            let message: [String: Any] = payload
+            if session.isReachable {
+                session.sendMessage(message, replyHandler: nil) { [weak session] _ in
+                    session?.transferUserInfo(message)
+                }
+            } else {
+                session.transferUserInfo(message)
+            }
+        }
+    }
+
+    private func flushPendingPayload() {
+        guard let payload = pendingPayload else { return }
+        pendingPayload = nil
+        guard WCSession.isSupported() else { return }
+        let session = WCSession.default
+        guard session.activationState == .activated else { return }
+        let message: [String: Any] = payload
+        if session.isReachable {
+            session.sendMessage(message, replyHandler: nil) { [weak session] _ in
+                session?.transferUserInfo(message)
+            }
+        } else {
+            session.transferUserInfo(message)
         }
     }
 
@@ -591,5 +664,10 @@ final class PhoneLinkManager: NSObject, WCSessionDelegate {
         currentActivity = nil
     }
 
-    nonisolated func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {}
+    nonisolated func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+        guard error == nil, activationState == .activated else { return }
+        Task { @MainActor [weak self] in
+            self?.flushPendingPayload()
+        }
+    }
 }

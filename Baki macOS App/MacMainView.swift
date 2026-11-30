@@ -181,6 +181,13 @@ struct MacMainView: View {
                 }
             }
         }
+        .task {
+            for await _ in NotificationCenter.default.notifications(named: .bakiDidSignOut) {
+                user = nil
+                unreadCount = 0
+                detailModel.reset()
+            }
+        }
     }
 
     private func sidebarRow(_ section: AppSection) -> some View {
@@ -245,6 +252,7 @@ struct MacMainView: View {
 // MARK: - Settings window (⌘,)
 
 struct MacSettingsView: View {
+    @AppStorage(AppAppearance.storageKey) private var appearance: AppAppearance = .system
     @AppStorage(AppTab.restoreKey) private var restoreLastTab = false
     @State private var showingSignOutConfirmation = false
 
@@ -258,6 +266,12 @@ struct MacSettingsView: View {
             }
 
             Section {
+                Picker("Vzhled", selection: $appearance) {
+                    ForEach(AppAppearance.allCases) { option in
+                        Text(option.title).tag(option)
+                    }
+                }
+
                 Toggle("Pamatovat si poslední stav", isOn: $restoreLastTab)
             } header: {
                 Text("Aplikace")

@@ -100,7 +100,9 @@ struct CredentialStorage {
         #if os(iOS)
         PushService.shared.disconnectOnSignOut()
         #endif
+        BakiClient.shared.resetSession()
         clear()
+        WidgetCenter.shared.reloadTimelines(ofKind: "BakiTimetableWidget")
         #if os(iOS)
         NotificationService.shared.clearState()
         #endif
@@ -153,7 +155,11 @@ final class BakiClient {
             base.removeLast()
         }
 
-        guard let url = URL(string: base + "/api/login") else {
+        guard let parsed = URL(string: base),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              !(parsed.host?.isEmpty ?? true),
+              let url = URL(string: base + "/api/login") else {
             throw APIError.invalidURL
         }
 
@@ -190,6 +196,7 @@ final class BakiClient {
             )
         }
 
+        resetSession()
         CredentialStorage.baseURL = base
         CredentialStorage.username = username
         CredentialStorage.bearer = accessToken
@@ -205,7 +212,14 @@ final class BakiClient {
         }
     }
 
+    private(set) var sessionGeneration: Int = 0
     private var refreshTask: Task<Bool, Never>?
+
+    func resetSession() {
+        sessionGeneration &+= 1
+        refreshTask?.cancel()
+        refreshTask = nil
+    }
 
     /// Proactively refreshes the access token if it is missing or close to expiring,
     /// avoiding multiple concurrent 401 retries during background checks.
@@ -225,20 +239,29 @@ final class BakiClient {
     }
 
     func refreshSession(failingToken: String? = nil) async -> Bool {
+        if Task.isCancelled { return false }
         if let refreshTask {
             return await refreshTask.value
         }
         if let failingToken, !CredentialStorage.bearer.isEmpty, CredentialStorage.bearer != failingToken {
             return true
         }
-        let task = Task { await performRefresh() }
+        let generation = sessionGeneration
+        let task = Task { await performRefresh(generation: generation) }
         refreshTask = task
-        let result = await task.value
-        refreshTask = nil
-        return result
+        defer {
+            if refreshTask == task {
+                refreshTask = nil
+            }
+        }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
-    private func performRefresh() async -> Bool {
+    private func performRefresh(generation: Int) async -> Bool {
         let base = CredentialStorage.baseURL
         let refreshToken = CredentialStorage.refreshToken
         guard !base.isEmpty, !refreshToken.isEmpty,
@@ -259,6 +282,9 @@ final class BakiClient {
 
         do {
             let (data, response) = try await session.data(for: request)
+            guard !Task.isCancelled, sessionGeneration == generation else {
+                return false
+            }
             guard let http = response as? HTTPURLResponse else {
                 return false
             }
@@ -289,11 +315,15 @@ final class BakiClient {
         recordSnapshot: Bool = true,
         timeout: TimeInterval? = nil
     ) async throws -> TimetableResponse {
+        let generation = sessionGeneration
         let dateStr = BakiDate.string(from: date ?? Date())
         let path = "/api/3/timetable/actual?date=\(dateStr)"
         let data = try await performAuthorizedRequest(path: path, method: "GET", timeout: timeout)
 
         let response = try JSONDecoder().decode(TimetableResponse.self, from: data)
+        guard sessionGeneration == generation, CredentialStorage.hasValidSession else {
+            throw CancellationError()
+        }
 
         if updatesCache {
             CredentialStorage.cacheTimetable(data)
@@ -310,9 +340,13 @@ final class BakiClient {
     }
 
     func fetchMarks(recordSnapshot: Bool = true, timeout: TimeInterval? = nil) async throws -> MarksResponse {
+        let generation = sessionGeneration
         let path = "/api/3/marks"
         let data = try await performAuthorizedRequest(path: path, method: "GET", timeout: timeout)
         let response = try JSONDecoder().decode(MarksResponse.self, from: data)
+        guard sessionGeneration == generation, CredentialStorage.hasValidSession else {
+            throw CancellationError()
+        }
         #if os(iOS)
         if recordSnapshot {
             NotificationService.shared.recordMarks(response)
@@ -335,15 +369,24 @@ final class BakiClient {
         var order: [String] = []
         for item in raw where !item.subjectID.isEmpty {
             if let existing = seen[item.subjectID] {
-                if let newTeacher = item.teacherName,
-                   let existingTeacher = existing.teacherName,
-                   !existingTeacher.localizedCaseInsensitiveContains(newTeacher) {
-                    seen[item.subjectID] = SubjectInfo(
-                        subjectID: existing.subjectID,
-                        subjectName: existing.subjectName,
-                        subjectAbbrev: existing.subjectAbbrev,
-                        teacherName: "\(existingTeacher), \(newTeacher)"
-                    )
+                if let newTeacher = item.teacherName?.trimmingCharacters(in: .whitespacesAndNewlines), !newTeacher.isEmpty {
+                    let existingTeacher = existing.teacherName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let mergedTeacher: String
+                    if existingTeacher.isEmpty {
+                        mergedTeacher = newTeacher
+                    } else if !existingTeacher.localizedCaseInsensitiveContains(newTeacher) {
+                        mergedTeacher = "\(existingTeacher), \(newTeacher)"
+                    } else {
+                        mergedTeacher = existingTeacher
+                    }
+                    if mergedTeacher != existing.teacherName {
+                        seen[item.subjectID] = SubjectInfo(
+                            subjectID: existing.subjectID,
+                            subjectName: existing.subjectName,
+                            subjectAbbrev: existing.subjectAbbrev,
+                            teacherName: mergedTeacher
+                        )
+                    }
                 }
             } else {
                 seen[item.subjectID] = item
@@ -369,9 +412,13 @@ final class BakiClient {
         recordSnapshot: Bool = true,
         timeout: TimeInterval? = nil
     ) async throws -> [KomensMessage] {
+        let generation = sessionGeneration
         let path = "/api/3/komens/messages/\(type.rawValue)"
         let data = try await performAuthorizedRequest(path: path, method: "POST", timeout: timeout)
         let response = try JSONDecoder().decode(KomensResponse.self, from: data)
+        guard sessionGeneration == generation, CredentialStorage.hasValidSession else {
+            throw CancellationError()
+        }
         let messages = response.messages ?? []
 
         let sorted = messages
@@ -451,8 +498,14 @@ final class BakiClient {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 
         let rawName = attachment.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let fileName = (rawName.isEmpty ? "Příloha" : rawName).replacingOccurrences(of: "/", with: "_")
-        let fileURL = folder.appendingPathComponent(fileName)
+        var sanitized = URL(fileURLWithPath: rawName).lastPathComponent
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if sanitized.isEmpty || sanitized == "." || sanitized == ".." {
+            sanitized = "Příloha"
+        }
+        let fileURL = folder.appendingPathComponent(sanitized)
         try data.write(to: fileURL, options: .atomic)
         return fileURL
     }
@@ -464,8 +517,14 @@ final class BakiClient {
         contentType: String? = nil,
         timeout: TimeInterval? = nil
     ) async throws -> Data {
+        let generation = sessionGeneration
         let base = CredentialStorage.baseURL
-        guard let url = URL(string: base + path) else {
+        guard !base.isEmpty,
+              let parsedBase = URL(string: base),
+              let scheme = parsedBase.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              !(parsedBase.host?.isEmpty ?? true),
+              let url = URL(string: base + path) else {
             throw APIError.invalidURL
         }
 
@@ -485,12 +544,21 @@ final class BakiClient {
 
         let initialBearer = CredentialStorage.bearer
         let (data, response) = try await session.data(for: makeRequest(bearer: initialBearer))
+        guard sessionGeneration == generation else {
+            throw CancellationError()
+        }
         if let http = response as? HTTPURLResponse, http.statusCode == 401 {
             let refreshed = await refreshSession(failingToken: initialBearer)
+            guard sessionGeneration == generation else {
+                throw CancellationError()
+            }
             guard refreshed else {
                 throw APIError.unauthorized
             }
             let (retryData, retryResponse) = try await session.data(for: makeRequest(bearer: CredentialStorage.bearer))
+            guard sessionGeneration == generation else {
+                throw CancellationError()
+            }
             return try validated(retryData, retryResponse)
         }
 

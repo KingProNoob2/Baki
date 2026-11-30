@@ -261,14 +261,16 @@ struct AbsenceScreen: View {
                     .font(.headline)
             }
 
-            HStack(spacing: 6) {
-                ForEach(kinds, id: \.self) { kind in
-                    Text("\(kind.count(in: day)) \(kind.shortTitle)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(kind.color)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(kind.color.opacity(0.15), in: Capsule())
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(kinds, id: \.self) { kind in
+                        Text("\(kind.count(in: day)) \(kind.shortTitle)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(kind.color)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(kind.color.opacity(0.15), in: Capsule())
+                    }
                 }
             }
         }
@@ -284,15 +286,15 @@ struct AbsenceScreen: View {
         } header: {
             Text("Podle předmětů")
         } footer: {
-            if let threshold {
+            if let threshold, threshold > 0 {
                 Text("Limit absence je \(threshold.formatted(.percent.precision(.fractionLength(0)))) hodin předmětu.")
             }
         }
     }
 
     private func subjectRow(_ subject: SubjectAbsence) -> some View {
-        let overLimit = threshold.map { subject.percentage >= $0 } ?? false
-        let nearLimit = threshold.map { subject.percentage >= $0 * 0.75 } ?? false
+        let overLimit = threshold.map { $0 > 0 && subject.percentage >= $0 } ?? false
+        let nearLimit = threshold.map { $0 > 0 && subject.percentage >= $0 * 0.75 } ?? false
         let color: Color = overLimit ? .red : (nearLimit ? .orange : .green)
 
         return VStack(alignment: .leading, spacing: 6) {
@@ -329,15 +331,21 @@ struct AbsenceScreen: View {
 
     private func load() async {
         isLoading = true
-        defer {
-            isLoading = false
-            loaded = true
-        }
+        defer { isLoading = false }
         do {
-            response = try await BakiClient.shared.fetchAbsence()
+            let fetched = try await BakiClient.shared.fetchAbsence()
+            guard !Task.isCancelled else { return }
+            response = fetched
             loadFailed = false
+            loaded = true
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             if response == nil { loadFailed = true }
+            loaded = true
         }
     }
 }

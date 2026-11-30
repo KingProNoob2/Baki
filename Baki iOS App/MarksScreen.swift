@@ -88,13 +88,14 @@ struct MarksScreen: View {
     @State private var subjects: [SubjectMarks] = []
     @State private var recentMarks: [SubjectMark] = []
     @State private var isLoading: Bool = false
+    @State private var hasLoaded: Bool = false
     @State private var loadFailed: Bool = false
     @State private var mode: Mode = SavedMode.load("marks", default: .subjects)
     @State private var expandedSubjects: Set<String> = []
     @State private var selectedMark: SubjectMark?
 
     private var usesDuoSplit: Bool {
-        allowsDuoSplit && DuoEnvironment.isInnerDisplay(
+        allowsDuoSplit && DuoEnvironment.isSplitAvailable(
             horizontalSizeClass: horizontalSizeClass,
             verticalSizeClass: verticalSizeClass
         )
@@ -110,7 +111,7 @@ struct MarksScreen: View {
 
     var body: some View {
         Group {
-            if subjects.isEmpty && isLoading {
+            if !hasLoaded && isLoading {
                 MarksSkeleton()
             } else if subjects.isEmpty && loadFailed {
                 ContentUnavailableView {
@@ -367,15 +368,23 @@ struct MarksScreen: View {
 
     private func loadMarks() async {
         isLoading = true
+        defer { isLoading = false }
         do {
             let response = try await BakiClient.shared.fetchMarks()
+            guard !Task.isCancelled else { return }
             subjects = response.subjects.map { MarksLogic.sortedNewestFirst($0) }
             recentMarks = MarksLogic.makeRecentMarks(from: subjects)
             loadFailed = false
+            hasLoaded = true
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             if subjects.isEmpty { loadFailed = true }
+            hasLoaded = true
         }
-        isLoading = false
     }
 }
 
@@ -455,6 +464,15 @@ enum MarkColor {
 
     static func forAverage(_ text: String) -> Color {
         guard let avg = parseAverage(text) else { return .secondary }
+        if text.contains("%") {
+            switch avg {
+            case 85...: return .green
+            case 70..<85: return .teal
+            case 50..<70: return .yellow
+            case 35..<50: return .orange
+            default: return .red
+            }
+        }
         return forGrade(avg)
     }
 }

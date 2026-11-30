@@ -73,6 +73,32 @@ enum AppTab: String {
     static let lastKey = "lastTab"
 }
 
+enum AppAppearance: String, CaseIterable, Identifiable {
+    case system
+    case light
+    case dark
+
+    static let storageKey = "appAppearance"
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .system: return "Systém"
+        case .light: return "Světlý"
+        case .dark: return "Tmavý"
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
 enum SavedMode {
     static func load<T: RawRepresentable>(_ key: String, default fallback: T) -> T where T.RawValue == String {
         let defaults = UserDefaults.standard
@@ -88,11 +114,8 @@ enum SavedMode {
 }
 
 #if os(iOS)
-private enum MoreDestination: Hashable {
-    case noticeboard
-}
-
 private enum MoreSection: String, CaseIterable, Identifiable, Hashable {
+    case account
     case absence
     case certificate
     case noticeboard
@@ -101,12 +124,57 @@ private enum MoreSection: String, CaseIterable, Identifiable, Hashable {
     case settings
 
     var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .account: return "Účet"
+        case .absence: return "Absence"
+        case .certificate: return "Vysvědčení"
+        case .noticeboard: return "Nástěnka"
+        case .predictor: return "Předvídač"
+        case .themes: return "Témata"
+        case .settings: return "Nastavení"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .account: return "person.crop.circle"
+        case .absence: return "person.badge.clock"
+        case .certificate: return "graduationcap"
+        case .noticeboard: return "pin"
+        case .predictor: return "wand.and.sparkles"
+        case .themes: return "book.pages"
+        case .settings: return "gearshape"
+        }
+    }
+
+    @MainActor @ViewBuilder
+    func destinationView(user: UserInfo?, onUserLoaded: ((UserInfo) -> Void)? = nil) -> some View {
+        switch self {
+        case .account:
+            UserProfileScreen(initialUser: user, onUserLoaded: onUserLoaded)
+        case .absence:
+            AbsenceScreen()
+        case .certificate:
+            CertificateScreen()
+        case .noticeboard:
+            NoticeboardScreen()
+        case .predictor:
+            PredictorScreen()
+        case .themes:
+            ThemesScreen()
+        case .settings:
+            SettingsScreen()
+        }
+    }
 }
 
 struct MainTabView: View {
     @State private var unreadCount = 0
     @State private var selection: AppTab
-    @State private var morePath: [MoreDestination] = []
+    @State private var user: UserInfo?
+    @State private var morePath: [MoreSection] = []
     @State private var moreSplitSelection: MoreSection = .absence
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -120,18 +188,11 @@ struct MainTabView: View {
         _selection = State(initialValue: restore ? saved ?? .marks : .marks)
     }
 
-    private var isDuoInnerDisplay: Bool {
-        DuoEnvironment.isInnerDisplay(
+    private var usesMoreSplit: Bool {
+        DuoEnvironment.isSplitAvailable(
             horizontalSizeClass: horizontalSizeClass,
             verticalSizeClass: verticalSizeClass
         )
-    }
-
-    private var usesMoreSplit: Bool {
-        if #available(iOS 27.1, *) {
-            return isDuoInnerDisplay
-        }
-        return false
     }
 
     var body: some View {
@@ -154,11 +215,13 @@ struct MainTabView: View {
                     compactMoreTab
                 } primary: {
                     NavigationStack {
-                        MoreSplitMenu(selection: $moreSplitSelection)
+                        MoreSplitMenu(selection: $moreSplitSelection, user: $user)
                     }
                 } secondary: {
                     NavigationStack {
-                        MoreSplitDetail(selection: moreSplitSelection)
+                        moreSplitSelection.destinationView(user: user) { updated in
+                            user = updated
+                        }
                     }
                     .id(moreSplitSelection)
                     // Prevent nested splits inside More's detail column.
@@ -215,11 +278,10 @@ struct MainTabView: View {
 
     private var compactMoreTab: some View {
         NavigationStack(path: $morePath) {
-            MoreScreen()
-                .navigationDestination(for: MoreDestination.self) { destination in
-                    switch destination {
-                    case .noticeboard:
-                        NoticeboardScreen()
+            MoreScreen(user: $user)
+                .navigationDestination(for: MoreSection.self) { section in
+                    section.destinationView(user: user) { updated in
+                        user = updated
                     }
                 }
         }
@@ -233,47 +295,27 @@ struct MainTabView: View {
 }
 
 struct MoreScreen: View {
-    @State private var user: UserInfo?
+    @Binding var user: UserInfo?
 
     var body: some View {
         GroupedList {
             Section {
-                accountRow
-            }
-
-            Section {
-                NavigationLink {
-                    AbsenceScreen()
-                } label: {
-                    Label("Absence", systemImage: "person.badge.clock")
-                }
-                NavigationLink {
-                    CertificateScreen()
-                } label: {
-                    Label("Vysvědčení", systemImage: "graduationcap")
-                }
-                NavigationLink {
-                    NoticeboardScreen()
-                } label: {
-                    Label("Nástěnka", systemImage: "pin")
-                }
-                NavigationLink {
-                    PredictorScreen()
-                } label: {
-                    Label("Předvídač", systemImage: "wand.and.sparkles")
-                }
-                NavigationLink {
-                    ThemesScreen()
-                } label: {
-                    Label("Témata", systemImage: "book.pages")
+                NavigationLink(value: MoreSection.account) {
+                    MoreAccountRow(user: user)
                 }
             }
 
             Section {
-                NavigationLink {
-                    SettingsScreen()
-                } label: {
-                    Label("Nastavení", systemImage: "gearshape")
+                ForEach([MoreSection.absence, .certificate, .noticeboard, .predictor, .themes]) { section in
+                    NavigationLink(value: section) {
+                        Label(section.title, systemImage: section.systemImage)
+                    }
+                }
+            }
+
+            Section {
+                NavigationLink(value: MoreSection.settings) {
+                    Label(MoreSection.settings.title, systemImage: MoreSection.settings.systemImage)
                 }
             }
         }
@@ -283,19 +325,20 @@ struct MoreScreen: View {
             user = try? await BakiClient.shared.fetchUser()
         }
     }
-
-    private var accountRow: some View {
-        MoreAccountRow(user: user)
-    }
 }
 
 private struct MoreAccountRow: View {
     let user: UserInfo?
 
     var body: some View {
-        let name = user?.displayName ?? ""
-        let details = [user?.className, user?.userTypeText].compactMap { $0 }.joined(separator: " · ")
-        let school = user?.schoolName ?? (user == nil ? URL(string: CredentialStorage.baseURL)?.host() ?? "" : "")
+        let name = user?.displayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let details = [user?.className, user?.userTypeText]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+        let rawSchool = user?.schoolName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let fallbackHost = URL(string: CredentialStorage.baseURL)?.host() ?? ""
+        let school = rawSchool.isEmpty ? fallbackHost : rawSchool
 
         return HStack(spacing: 14) {
             SenderAvatar(name: name.isEmpty ? nil : name)
@@ -327,24 +370,30 @@ private struct MoreAccountRow: View {
 
 private struct MoreSplitMenu: View {
     @Binding var selection: MoreSection
-    @State private var user: UserInfo?
+    @Binding var user: UserInfo?
 
     var body: some View {
         GroupedList {
             Section {
-                MoreAccountRow(user: user)
+                Button {
+                    selection = .account
+                } label: {
+                    MoreAccountRow(user: user)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .listRowBackground(selection == .account ? Color.accentColor.opacity(0.14) : nil)
             }
 
             Section {
-                sectionRow(.absence, title: "Absence", systemImage: "person.badge.clock")
-                sectionRow(.certificate, title: "Vysvědčení", systemImage: "graduationcap")
-                sectionRow(.noticeboard, title: "Nástěnka", systemImage: "pin")
-                sectionRow(.predictor, title: "Předvídač", systemImage: "wand.and.sparkles")
-                sectionRow(.themes, title: "Témata", systemImage: "book.pages")
+                ForEach([MoreSection.absence, .certificate, .noticeboard, .predictor, .themes]) { section in
+                    sectionRow(section)
+                }
             }
 
             Section {
-                sectionRow(.settings, title: "Nastavení", systemImage: "gearshape")
+                sectionRow(.settings)
             }
         }
         .groupedList()
@@ -355,12 +404,12 @@ private struct MoreSplitMenu: View {
         }
     }
 
-    private func sectionRow(_ section: MoreSection, title: String, systemImage: String) -> some View {
+    private func sectionRow(_ section: MoreSection) -> some View {
         let isSelected = selection == section
         return Button {
             selection = section
         } label: {
-            Label(title, systemImage: systemImage)
+            Label(section.title, systemImage: section.systemImage)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
         }
@@ -368,30 +417,10 @@ private struct MoreSplitMenu: View {
         .listRowBackground(isSelected ? Color.accentColor.opacity(0.14) : nil)
     }
 }
-
-private struct MoreSplitDetail: View {
-    let selection: MoreSection
-
-    var body: some View {
-        switch selection {
-        case .absence:
-            AbsenceScreen()
-        case .certificate:
-            CertificateScreen()
-        case .noticeboard:
-            NoticeboardScreen()
-        case .predictor:
-            PredictorScreen()
-        case .themes:
-            ThemesScreen()
-        case .settings:
-            SettingsScreen()
-        }
-    }
-}
 struct SettingsScreen: View {
     @State private var showingSignOutConfirmation = false
     @State private var notificationService = NotificationService.shared
+    @AppStorage(AppAppearance.storageKey) private var appearance: AppAppearance = .system
     @AppStorage(AppTab.restoreKey) private var restoreLastTab = false
 
     var body: some View {
@@ -417,6 +446,14 @@ struct SettingsScreen: View {
             PushServerSection()
 
             Section {
+                Picker(selection: $appearance) {
+                    ForEach(AppAppearance.allCases) { option in
+                        Text(option.title).tag(option)
+                    }
+                } label: {
+                    Label("Vzhled", systemImage: "circle.lefthalf.filled")
+                }
+
                 Toggle(isOn: $restoreLastTab) {
                     Label("Pamatovat si poslední stav", systemImage: "arrow.uturn.backward.circle")
                 }
@@ -535,6 +572,216 @@ struct SettingsScreen: View {
             } else {
                 Text("Změny se kontrolují automaticky na pozadí přes Obnovení na pozadí v iOS.")
             }
+        }
+    }
+}
+
+struct UserProfileScreen: View {
+    @State private var user: UserInfo?
+    @State private var isLoading = false
+    @State private var loadFailed = false
+    private let onUserLoaded: ((UserInfo) -> Void)?
+
+    init(initialUser: UserInfo? = nil, onUserLoaded: ((UserInfo) -> Void)? = nil) {
+        _user = State(initialValue: initialUser)
+        self.onUserLoaded = onUserLoaded
+    }
+
+    var body: some View {
+        Group {
+            if user == nil && isLoading {
+                ProgressView()
+            } else if user == nil && loadFailed {
+                ContentUnavailableView {
+                    Label("Údaje o uživateli se nepodařilo načíst", systemImage: "exclamationmark.triangle")
+                } actions: {
+                    Button("Zkusit znovu") { Task { await loadUser() } }
+                }
+            } else {
+                profileList
+            }
+        }
+        .navigationTitle("Účet")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            guard user == nil else { return }
+            await loadUser()
+        }
+        .refreshable {
+            await loadUser()
+        }
+    }
+
+    private var profileList: some View {
+        let name = user?.displayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let roleText = user?.userTypeText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let subtitleParts = [roleText.isEmpty ? nil : roleText.capitalizedFirst, user?.className]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+        let school = user?.schoolName ?? CredentialStorage.schoolHost
+        let username = CredentialStorage.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let semester = user?.actualSemester
+        let modules = user?.activeModules ?? []
+
+        return GroupedList {
+            Section {
+                VStack(spacing: 10) {
+                    SenderAvatar(name: name.isEmpty ? nil : name)
+                        .scaleEffect(1.6)
+                        .frame(width: 72, height: 72)
+
+                    VStack(spacing: 3) {
+                        Text(name.isEmpty ? "Účet" : name)
+                            .font(.title2.bold())
+                            .multilineTextAlignment(.center)
+                        if !subtitleParts.isEmpty {
+                            Text(subtitleParts.joined(separator: " · "))
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+            }
+
+            Section("Informace o účtu") {
+                if let fullName = user?.trimmedFullName {
+                    LabeledContent {
+                        Text(fullName)
+                            .multilineTextAlignment(.trailing)
+                    } label: {
+                        Label("Celé jméno", systemImage: "person")
+                    }
+                }
+
+                let displayedRole = roleText.isEmpty
+                    ? (user?.userType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+                    : roleText
+                if !displayedRole.isEmpty {
+                    LabeledContent {
+                        Text(displayedRole.capitalizedFirst)
+                    } label: {
+                        Label("Role", systemImage: "person.badge.key")
+                    }
+                }
+
+                if let className = user?.fullClassName {
+                    LabeledContent {
+                        Text(className)
+                    } label: {
+                        Label("Třída", systemImage: "person.3")
+                    }
+                }
+
+                if let studyYear = user?.studyYear, studyYear > 0 {
+                    LabeledContent {
+                        Text("\(studyYear). ročník")
+                    } label: {
+                        Label("Ročník studia", systemImage: "graduationcap")
+                    }
+                }
+
+                if !school.isEmpty {
+                    LabeledContent {
+                        Text(school)
+                            .multilineTextAlignment(.trailing)
+                    } label: {
+                        Label("Škola", systemImage: "building.columns")
+                    }
+                }
+
+                if let schoolType = user?.trimmedSchoolType {
+                    LabeledContent {
+                        Text(schoolType)
+                            .multilineTextAlignment(.trailing)
+                    } label: {
+                        Label("Typ školy", systemImage: "book.closed")
+                    }
+                }
+
+                if !username.isEmpty {
+                    LabeledContent {
+                        Text(username)
+                            .textSelection(.enabled)
+                    } label: {
+                        Label("Uživatelské jméno", systemImage: "at")
+                    }
+                }
+
+                if let uid = user?.trimmedUserUID {
+                    LabeledContent {
+                        Text(uid)
+                            .font(.callout.monospaced())
+                            .textSelection(.enabled)
+                    } label: {
+                        Label("UID uživatele", systemImage: "number")
+                    }
+                }
+            }
+
+            if let semester, semester.displayTitle != nil || semester.dateRangeText != nil {
+                Section("Aktuální pololetí") {
+                    if let title = semester.displayTitle {
+                        LabeledContent {
+                            Text(title)
+                        } label: {
+                            Label("Pololetí", systemImage: "calendar")
+                        }
+                    }
+
+                    if let range = semester.dateRangeText {
+                        LabeledContent {
+                            Text(range)
+                        } label: {
+                            Label("Období", systemImage: "calendar.badge.clock")
+                        }
+                    }
+                }
+            }
+
+            if !modules.isEmpty {
+                Section("Povolené moduly (\(modules.count))") {
+                    ForEach(modules) { module in
+                        DisclosureGroup {
+                            ForEach(module.rights, id: \.self) { right in
+                                Text(right)
+                                    .font(.footnote.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        } label: {
+                            HStack {
+                                Label(module.displayName, systemImage: module.systemImage)
+                                Spacer()
+                                Text("\(module.rights.count)")
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .groupedList()
+    }
+
+    private func loadUser() async {
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            let fetched = try await BakiClient.shared.fetchUser()
+            guard !Task.isCancelled else { return }
+            user = fetched
+            loadFailed = false
+            onUserLoaded?(fetched)
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
+        } catch {
+            guard !Task.isCancelled else { return }
+            if user == nil { loadFailed = true }
         }
     }
 }

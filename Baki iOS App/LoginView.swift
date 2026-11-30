@@ -11,6 +11,7 @@ struct LoginScreen: View {
     @State private var password = ""
     @State private var isLoggingIn = false
     @State private var errorMessage: String?
+    @State private var showingSetup = false
     @FocusState private var focus: Field?
 
     private var canSubmit: Bool {
@@ -21,32 +22,37 @@ struct LoginScreen: View {
 
     var body: some View {
         Group {
-            #if os(iOS)
-            DuoAdaptiveSplit(primaryRatio: 0.42) {
-                compactBody
-            } primary: {
-                VStack {
-                    Spacer(minLength: 0)
-                    header
-                    Spacer(minLength: 0)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(24)
-            } secondary: {
-                ScrollView {
-                    VStack(spacing: 24) {
-                        formControls
+            if showingSetup {
+                LoginSetupView(onContinue: finishSignIn)
+                    .transition(.opacity)
+            } else {
+                #if os(iOS)
+                DuoAdaptiveSplit(primaryRatio: 0.42) {
+                    compactBody
+                } primary: {
+                    VStack {
+                        Spacer(minLength: 0)
+                        header
+                        Spacer(minLength: 0)
                     }
-                    .frame(maxWidth: 400)
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 32)
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(24)
+                } secondary: {
+                    ScrollView {
+                        VStack(spacing: 24) {
+                            formControls
+                        }
+                        .frame(maxWidth: 400)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 32)
+                        .frame(maxWidth: .infinity)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
                 }
-                .scrollBounceBehavior(.basedOnSize)
+                #else
+                compactBody
+                #endif
             }
-            #else
-            compactBody
-            #endif
         }
         .sheet(isPresented: $showingSchoolPicker) {
             SchoolPicker { school = $0 }
@@ -194,7 +200,7 @@ struct LoginScreen: View {
 
     private func login() async {
         let user = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard canSubmit else { return }
+        guard !isLoggingIn, canSubmit else { return }
 
         isLoggingIn = true
         errorMessage = nil
@@ -203,12 +209,151 @@ struct LoginScreen: View {
         do {
             try await BakiClient.shared.login(schoolURL: school?.schoolUrl ?? "", username: user, password: password)
             WidgetCenter.shared.reloadTimelines(ofKind: "BakiTimetableWidget")
-            NotificationCenter.default.post(name: .bakiDidSignIn, object: nil)
+            password = ""
+            withAnimation {
+                showingSetup = true
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
 
         isLoggingIn = false
+    }
+
+    private func finishSignIn() {
+        NotificationCenter.default.post(name: .bakiDidSignIn, object: nil)
+    }
+}
+
+private struct LoginSetupView: View {
+    let onContinue: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage(AppAppearance.storageKey) private var appearance: AppAppearance = .system
+    @AppStorage(AppTab.restoreKey) private var restoreLastTab = false
+
+    private var isDarkMode: Binding<Bool> {
+        Binding(
+            get: { appearance == .dark || (appearance == .system && colorScheme == .dark) },
+            set: { appearance = $0 ? .dark : .light }
+        )
+    }
+
+    var body: some View {
+        #if os(iOS)
+        DuoAdaptiveSplit(primaryRatio: 0.42) {
+            compactBody
+        } primary: {
+            VStack {
+                Spacer(minLength: 0)
+                header
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(24)
+        } secondary: {
+            ScrollView {
+                VStack(spacing: 24) {
+                    setupControls
+                }
+                .frame(maxWidth: 400)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 32)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        #else
+        compactBody
+        #endif
+    }
+
+    private var compactBody: some View {
+        #if os(iOS)
+        Group {
+            if #available(iOS 27.1, *) {
+                LoginCompactBody27_1(header: header, formControls: setupControls)
+            } else {
+                standardCompactBody
+            }
+        }
+        #else
+        standardCompactBody
+        #endif
+    }
+
+    private var standardCompactBody: some View {
+        ScrollView {
+            VStack(spacing: 28) {
+                header
+                setupControls
+            }
+            .frame(maxWidth: 400)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 40)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+    }
+
+    private var header: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "slider.horizontal.3")
+                .font(.system(size: 38))
+                .foregroundStyle(.white)
+                .frame(width: 84, height: 84)
+                .background(Color.accentColor.gradient, in: .rect(cornerRadius: 22, style: .continuous))
+            Text("Rychlé nastavení")
+                .font(.largeTitle.bold())
+            Text("Přizpůsobte si aplikaci před začátkem")
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+    }
+
+    @ViewBuilder
+    private var setupControls: some View {
+        VStack(spacing: 0) {
+            setupRow(icon: isDarkMode.wrappedValue ? "moon.fill" : "sun.max.fill") {
+                Toggle("Tmavý režim", isOn: isDarkMode)
+            }
+            Divider().padding(.leading, 44)
+            setupRow(icon: "arrow.uturn.backward.circle") {
+                Toggle(isOn: $restoreLastTab) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Pamatovat si poslední stav")
+                        Text("Otevře poslední záložku a zvolené zobrazení.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 16, style: .continuous))
+
+        Button(action: onContinue) {
+            Text("Pokračovat")
+                .fontWeight(.semibold)
+                .frame(maxWidth: .infinity, minHeight: 28)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
+
+        Text("Všechna nastavení můžete kdykoli změnit v Nastavení.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+    }
+
+    private func setupRow<Content: View>(icon: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .foregroundStyle(.secondary)
+                .frame(width: 20)
+            content()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 }
 

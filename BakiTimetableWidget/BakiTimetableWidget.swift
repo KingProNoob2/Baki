@@ -68,9 +68,14 @@ struct Change: Codable {
     let typeName: String?
 
     var isCancelled: Bool {
-        description?.localizedCaseInsensitiveContains("odpad") == true ||
-        changeType?.localizedCaseInsensitiveContains("odpad") == true ||
-        typeName?.localizedCaseInsensitiveContains("odpad") == true
+        let values = [description, changeType, typeName].compactMap { $0 }
+        return values.contains { text in
+            text.localizedCaseInsensitiveContains("odpad") ||
+            text.localizedCaseInsensitiveContains("zruš") ||
+            text.localizedCaseInsensitiveContains("cancel") ||
+            text.localizedCaseInsensitiveContains("removed") ||
+            text.localizedCaseInsensitiveContains("dropped")
+        }
     }
 
     enum CodingKeys: String, CodingKey {
@@ -91,6 +96,13 @@ struct Teacher: Codable, Identifiable {
         case abbrev = "Abbrev"
         case name = "Name"
     }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        abbrev = try c.decodeIfPresent(String.self, forKey: .abbrev) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+    }
 }
 
 struct Subject: Codable, Identifiable {
@@ -103,6 +115,13 @@ struct Subject: Codable, Identifiable {
         case abbrev = "Abbrev"
         case name = "Name"
     }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        abbrev = try c.decodeIfPresent(String.self, forKey: .abbrev) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+    }
 }
 
 struct Room: Codable, Identifiable {
@@ -114,6 +133,13 @@ struct Room: Codable, Identifiable {
         case id = "Id"
         case abbrev = "Abbrev"
         case name = "Name"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        abbrev = try c.decodeIfPresent(String.self, forKey: .abbrev) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
     }
 }
 
@@ -157,28 +183,25 @@ private func cachedOr(_ error: String) -> (response: TimetableResponse?, error: 
     return (nil, error)
 }
 
-private let dayDateFormatter: DateFormatter = {
+private func makeDayDateFormatter() -> DateFormatter {
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "en_US_POSIX")
-    formatter.timeZone = TimeZone.current
+    formatter.timeZone = .autoupdatingCurrent
     formatter.dateFormat = "yyyy-MM-dd"
     return formatter
-}()
-
-private let isoFractionalFormatter: ISO8601DateFormatter = {
-    let formatter = ISO8601DateFormatter()
-    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    return formatter
-}()
-
-private let isoStandardFormatter = ISO8601DateFormatter()
+}
 
 private func parseDateFromDay(_ dateString: String) -> Date? {
     if let datePart = dateString.split(separator: "T").first, datePart.count == 10,
-       let d = dayDateFormatter.date(from: String(datePart)) {
+       let d = makeDayDateFormatter().date(from: String(datePart)) {
         return d
     }
-    return isoFractionalFormatter.date(from: dateString) ?? isoStandardFormatter.date(from: dateString)
+    let isoFractional = ISO8601DateFormatter()
+    isoFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let d = isoFractional.date(from: dateString) {
+        return d
+    }
+    return ISO8601DateFormatter().date(from: dateString)
 }
 
 private struct TimetableLookup {
@@ -236,10 +259,79 @@ private func saveTokenExpiry(from json: [String: Any]) {
     }
 }
 
+private actor WidgetAuthRefresher {
+    static let shared = WidgetAuthRefresher()
+
+    enum RefreshResult: Sendable {
+        case refreshed(String)
+        case unauthorized
+        case failed(String)
+    }
+
+    func refresh(baseURL: String, failingToken: String?) async -> RefreshResult {
+        let credentials = await MainActor.run {
+            (bearer: getCredential("bearer"), refreshToken: getCredential("refreshToken"))
+        }
+        if let failingToken, !credentials.bearer.isEmpty, credentials.bearer != failingToken {
+            return .refreshed(credentials.bearer)
+        }
+        guard !credentials.refreshToken.isEmpty, let loginURL = URL(string: baseURL + "/api/login") else {
+            return .unauthorized
+        }
+
+        var loginReq = URLRequest(url: loginURL)
+        loginReq.httpMethod = "POST"
+        loginReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let encRefresh = credentials.refreshToken.addingPercentEncoding(withAllowedCharacters: allowed) ?? credentials.refreshToken
+        loginReq.httpBody = "client_id=ANDR&grant_type=refresh_token&refresh_token=\(encRefresh)".data(using: .utf8)
+
+        let session = await MainActor.run { widgetSession }
+        do {
+            let (loginData, loginResp) = try await session.data(for: loginReq)
+            guard let httpLogin = loginResp as? HTTPURLResponse else {
+                return .failed("Chyba sítě")
+            }
+            if httpLogin.statusCode == 400 || httpLogin.statusCode == 401 {
+                return .unauthorized
+            }
+            guard httpLogin.statusCode == 200,
+                  let json = try? JSONSerialization.jsonObject(with: loginData) as? [String: Any],
+                  let newBearer = json["access_token"] as? String, !newBearer.isEmpty else {
+                return .failed("Chyba přihlášení (\(httpLogin.statusCode))")
+            }
+            let newRefresh = json["refresh_token"] as? String
+            let expiresIn = (json["expires_in"] as? TimeInterval)
+                ?? (json["expires_in"] as? Int).map(TimeInterval.init)
+            await MainActor.run {
+                saveCredential(newBearer, key: "bearer")
+                if let newRefresh, !newRefresh.isEmpty {
+                    saveCredential(newRefresh, key: "refreshToken")
+                }
+                if let expiresIn, expiresIn > 0 {
+                    sharedDefaults?.set(Date(timeIntervalSinceNow: expiresIn).timeIntervalSince1970, forKey: "tokenExpiresAt")
+                }
+            }
+            return .refreshed(newBearer)
+        } catch {
+            return .failed("Chyba sítě")
+        }
+    }
+}
+
 private func fetchTimetableResponse() async -> (response: TimetableResponse?, error: String?) {
     let baseURL = getCredential("baseURL")
     let refreshToken = getCredential("refreshToken")
-    guard !baseURL.isEmpty, !refreshToken.isEmpty else {
+    guard !baseURL.isEmpty,
+          let parsedBase = URL(string: baseURL),
+          let scheme = parsedBase.scheme?.lowercased(),
+          scheme == "http" || scheme == "https",
+          !(parsedBase.host?.isEmpty ?? true) else {
+        return cachedOr("Přihlaste se v aplikaci")
+    }
+    guard !refreshToken.isEmpty else {
         return cachedOr("Přihlaste se v aplikaci")
     }
 
@@ -247,16 +339,16 @@ private func fetchTimetableResponse() async -> (response: TimetableResponse?, er
     let weekday = Calendar.current.component(.weekday, from: now)
     let daysAhead = weekday == 7 ? 2 : (weekday == 1 ? 1 : 0)
     let queryDate = Calendar.current.date(byAdding: .day, value: daysAhead, to: now) ?? now
-    let todayStr = dayDateFormatter.string(from: queryDate)
+    let todayStr = makeDayDateFormatter().string(from: queryDate)
 
     guard let ttURL = URL(string: baseURL + "/api/3/timetable/actual?date=\(todayStr)") else {
         return (loadCachedTimetable(), "Chybná URL")
     }
 
-    var bearer = getCredential("bearer")
+    let initialBearer = getCredential("bearer")
 
-    if !bearer.isEmpty {
-        switch await requestTimetable(ttURL, bearer: bearer) {
+    if !initialBearer.isEmpty {
+        switch await requestTimetable(ttURL, bearer: initialBearer) {
         case .success(let decoded):
             return (decoded, nil)
         case .failed:
@@ -266,44 +358,21 @@ private func fetchTimetableResponse() async -> (response: TimetableResponse?, er
         }
     }
 
-    guard let loginURL = URL(string: baseURL + "/api/login") else {
-        return (loadCachedTimetable(), "Chybná URL")
-    }
-    var loginReq = URLRequest(url: loginURL)
-    loginReq.httpMethod = "POST"
-    loginReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-
-    var allowed = CharacterSet.alphanumerics
-    allowed.insert(charactersIn: "-._~")
-    let encRefresh = refreshToken.addingPercentEncoding(withAllowedCharacters: allowed) ?? refreshToken
-    loginReq.httpBody = "client_id=ANDR&grant_type=refresh_token&refresh_token=\(encRefresh)".data(using: .utf8)
-
-    do {
-        let (loginData, loginResp) = try await widgetSession.data(for: loginReq)
-        if let httpLogin = loginResp as? HTTPURLResponse, (httpLogin.statusCode == 400 || httpLogin.statusCode == 401) {
-            return (loadCachedTimetable(), "Přihlaste se znovu")
+    switch await WidgetAuthRefresher.shared.refresh(baseURL: baseURL, failingToken: initialBearer.isEmpty ? nil : initialBearer) {
+    case .unauthorized:
+        return (nil, "Přihlaste se znovu")
+    case .failed(let message):
+        return cachedOr(message)
+    case .refreshed(let freshBearer):
+        switch await requestTimetable(ttURL, bearer: freshBearer) {
+        case .success(let decoded):
+            return (decoded, nil)
+        case .unauthorized:
+            return (nil, "Přihlaste se znovu")
+        case .failed:
+            return cachedOr("Chyba rozvrhu")
         }
-        if let json = try? JSONSerialization.jsonObject(with: loginData) as? [String: Any],
-           let newBearer = json["access_token"] as? String, !newBearer.isEmpty {
-            bearer = newBearer
-            saveCredential(newBearer, key: "bearer")
-            if let newRefresh = json["refresh_token"] as? String, !newRefresh.isEmpty {
-                saveCredential(newRefresh, key: "refreshToken")
-            }
-            saveTokenExpiry(from: json)
-        }
-    } catch {
-        return cachedOr("Chyba sítě")
     }
-
-    guard !bearer.isEmpty else {
-        return cachedOr("Přihlaste se")
-    }
-
-    if case .success(let decoded) = await requestTimetable(ttURL, bearer: bearer) {
-        return (decoded, nil)
-    }
-    return cachedOr("Chyba rozvrhu")
 }
 
 private func parseLessons(for day: Day, lookup: TimetableLookup, on baseDate: Date) -> [LessonInfo] {
@@ -315,8 +384,8 @@ private func parseLessons(for day: Day, lookup: TimetableLookup, on baseDate: Da
         guard let atoms = groupedAtoms[hourId], !atoms.isEmpty,
               let hour = lookup.hours[hourId] else { continue }
 
-        let endParts = hour.endTime.split(separator: ":")
-        let begParts = hour.beginTime.split(separator: ":")
+        let endParts = hour.endTime.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
+        let begParts = hour.beginTime.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
         guard endParts.count >= 2, begParts.count >= 2,
               let endH = Int(endParts[0]), let endM = Int(endParts[1]),
               let begH = Int(begParts[0]), let begM = Int(begParts[1]),
@@ -358,7 +427,7 @@ private func parseLessons(for day: Day, lookup: TimetableLookup, on baseDate: Da
 }
 
 private func lessons(on date: Date, in response: TimetableResponse, lookup: TimetableLookup) -> [LessonInfo] {
-    let target = dayDateFormatter.string(from: date)
+    let target = makeDayDateFormatter().string(from: date)
     let day = response.days.first { day in
         if day.date.contains(target) { return true }
         guard let d = parseDateFromDay(day.date) else { return false }
@@ -485,15 +554,20 @@ struct Provider: AppIntentTimelineProvider {
 
         for futureDay in futureDays.prefix(2) {
             let futureLessons = parseLessons(for: futureDay.day, lookup: lookup, on: futureDay.date)
-            guard var firstLesson = futureLessons.first else { continue }
+            if var firstLesson = futureLessons.first {
+                if let morningDate = Calendar.current.date(bySettingHour: 6, minute: 0, second: 0, of: futureDay.date),
+                   morningDate > now {
+                    firstLesson.isNow = false
+                    entries.append(SimpleEntry(date: morningDate, configuration: configuration, lesson: firstLesson, message: nil))
+                }
 
-            if let morningDate = Calendar.current.date(bySettingHour: 6, minute: 0, second: 0, of: futureDay.date),
-               morningDate > now {
-                firstLesson.isNow = false
-                entries.append(SimpleEntry(date: morningDate, configuration: configuration, lesson: firstLesson, message: nil))
+                appendTransitions(for: futureLessons, after: now, configuration: configuration, to: &entries)
+            } else {
+                let dayStart = Calendar.current.startOfDay(for: futureDay.date)
+                if dayStart > now {
+                    entries.append(SimpleEntry(date: dayStart, configuration: configuration, lesson: nil, message: "Dnes volno"))
+                }
             }
-
-            appendTransitions(for: futureLessons, after: now, configuration: configuration, to: &entries)
         }
 
         entries.sort(by: { $0.date < $1.date })
@@ -575,9 +649,9 @@ struct BakiTimetableWidgetEntryView: View {
             if let lesson = entry.lesson {
                 let roomStr = lesson.room.isEmpty ? "" : " • \(lesson.room)"
                 if lesson.isNow, let start = lesson.startDate, let end = lesson.endDate, start < end {
-                    Text("\(lesson.subject)\(roomStr) • \(Text(.currentDate, format: .timer(countingDownIn: start..<end.addingTimeInterval(60), maxPrecision: .seconds(60))))")
+                    Text("\(lesson.subject)\(roomStr) • \(Text(.currentDate, format: .timer(countingDownIn: start..<end.addingTimeInterval(59), maxPrecision: .seconds(60))))")
                 } else if let start = lesson.startDate, start > entry.date {
-                    Text("Příští: \(lesson.subject)\(roomStr) • za \(Text(.currentDate, format: .timer(countingDownIn: entry.date..<start.addingTimeInterval(60), maxPrecision: .seconds(60))))")
+                    Text("Příští: \(lesson.subject)\(roomStr) • za \(Text(.currentDate, format: .timer(countingDownIn: entry.date..<start.addingTimeInterval(59), maxPrecision: .seconds(60))))")
                 } else {
                     Text("Příští: \(lesson.subject)\(roomStr)")
                 }
@@ -596,7 +670,7 @@ struct BakiTimetableWidgetEntryView: View {
                                 if !lesson.room.isEmpty {
                                     Text("\(lesson.room) • ")
                                 }
-                                Text(.currentDate, format: .timer(countingDownIn: start..<end.addingTimeInterval(60), maxPrecision: .seconds(60)))
+                                Text(.currentDate, format: .timer(countingDownIn: start..<end.addingTimeInterval(59), maxPrecision: .seconds(60)))
                             }
                         } else if let start = lesson.startDate, start > entry.date {
                             HStack(spacing: 2) {
@@ -605,7 +679,7 @@ struct BakiTimetableWidgetEntryView: View {
                                 } else {
                                     Text("za ")
                                 }
-                                Text(.currentDate, format: .timer(countingDownIn: entry.date..<start.addingTimeInterval(60), maxPrecision: .seconds(60)))
+                                Text(.currentDate, format: .timer(countingDownIn: entry.date..<start.addingTimeInterval(59), maxPrecision: .seconds(60)))
                             }
                         } else {
                             Text(lesson.room.isEmpty ? lesson.timeRange : "\(lesson.room) • \(lesson.timeRange)")
@@ -673,7 +747,7 @@ struct BakiTimetableWidgetEntryView: View {
 
                             Spacer()
 
-                            Text(.currentDate, format: .timer(countingDownIn: start..<end.addingTimeInterval(60), maxPrecision: .seconds(60)))
+                            Text(.currentDate, format: .timer(countingDownIn: start..<end.addingTimeInterval(59), maxPrecision: .seconds(60)))
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(.green)
                                 .lineLimit(1)
@@ -693,7 +767,7 @@ struct BakiTimetableWidgetEntryView: View {
                             Text("Začíná za")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
-                            Text(.currentDate, format: .timer(countingDownIn: entry.date..<start.addingTimeInterval(60), maxPrecision: .seconds(60)))
+                            Text(.currentDate, format: .timer(countingDownIn: entry.date..<start.addingTimeInterval(59), maxPrecision: .seconds(60)))
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(.orange)
                                 .lineLimit(1)

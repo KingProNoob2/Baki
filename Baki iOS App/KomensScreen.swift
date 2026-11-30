@@ -23,6 +23,7 @@ struct MessagesScreen: View {
 
     @State private var messages: [KomensMessage] = []
     @State private var isLoading: Bool = false
+    @State private var hasLoaded = false
     @State private var loadFailed = false
     @State private var showingCompose = false
     @State private var searchText = ""
@@ -32,7 +33,7 @@ struct MessagesScreen: View {
     @State private var selectedMessageID: String?
 
     private var usesDuoSplit: Bool {
-        allowsDuoSplit && DuoEnvironment.isInnerDisplay(
+        allowsDuoSplit && DuoEnvironment.isSplitAvailable(
             horizontalSizeClass: horizontalSizeClass,
             verticalSizeClass: verticalSizeClass
         )
@@ -65,7 +66,7 @@ struct MessagesScreen: View {
 
     var body: some View {
         Group {
-            if messages.isEmpty && isLoading {
+            if !hasLoaded && isLoading {
                 MessagesSkeleton()
             } else if messages.isEmpty && loadFailed {
                 ContentUnavailableView {
@@ -74,9 +75,11 @@ struct MessagesScreen: View {
                     Button("Zkusit znovu") { Task { await loadMessages() } }
                 }
             } else if messages.isEmpty {
-                Text("Žádné zprávy")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                ContentUnavailableView("Žádné zprávy", systemImage: "tray")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .duoFloatingOverlay(isVisible: type == .received && !isSearching) {
+                        composeButton
+                    }
             } else {
                 DuoAdaptiveSplit(primaryRatio: 0.42) {
                     messagesList
@@ -166,6 +169,7 @@ struct MessagesScreen: View {
     private var detailPane: some View {
         if let message = selectedMessage {
             MessageDetailView(message: message, isEmbeddedInSplit: true)
+                .id(message.id)
                 .task(id: message.id) {
                     await markAsRead(message)
                 }
@@ -293,13 +297,22 @@ struct MessagesScreen: View {
 
     private func loadMessages() async {
         isLoading = true
+        defer { isLoading = false }
         do {
-            messages = try await BakiClient.shared.fetchMessages(type: type)
+            let fetched = try await BakiClient.shared.fetchMessages(type: type)
+            guard !Task.isCancelled else { return }
+            messages = fetched
             loadFailed = false
+            hasLoaded = true
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             if messages.isEmpty { loadFailed = true }
+            hasLoaded = true
         }
-        isLoading = false
     }
 }
 
@@ -617,11 +630,12 @@ private enum HTMLCleaner {
         return text
     }
 
-    static func convertAnchors(_ html: String, preserveLinks: Bool) -> String {
+    static func convertAnchors(_ html: String, preserveLinks: Bool) -> (text: String, preservedLinks: [(token: String, markdown: String)]) {
         guard let regex = anchorRegex, html.range(of: "<a", options: .caseInsensitive) != nil else {
-            return html
+            return (html, [])
         }
         var result = html
+        var preservedLinks: [(token: String, markdown: String)] = []
         let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
         for match in matches.reversed() {
             guard let fullRange = Range(match.range, in: result),
@@ -639,18 +653,21 @@ private enum HTMLCleaner {
                 let safeLabel = (label.isEmpty ? rawHref : label)
                     .replacingOccurrences(of: "[", with: "\\[")
                     .replacingOccurrences(of: "]", with: "\\]")
-                result.replaceSubrange(fullRange, with: "[\(safeLabel)](<\(rawHref)>)")
+                let token = "\u{E000}BAKILINK_\(preservedLinks.count)\u{E001}"
+                preservedLinks.append((token, "[\(safeLabel)](<\(rawHref)>)"))
+                result.replaceSubrange(fullRange, with: token)
             } else {
                 result.replaceSubrange(fullRange, with: label.isEmpty ? rawHref : label)
             }
         }
-        return result
+        return (result, preservedLinks)
     }
 }
 
 func cleanHTML(_ html: String, preserveLinks: Bool = false) -> String {
     guard !html.isEmpty else { return "" }
-    var text = HTMLCleaner.convertAnchors(html, preserveLinks: preserveLinks)
+    let converted = HTMLCleaner.convertAnchors(html, preserveLinks: preserveLinks)
+    var text = converted.text
 
     for (regex, template) in HTMLCleaner.replacements {
         text = HTMLCleaner.replace(regex, in: text, with: template)
@@ -658,6 +675,10 @@ func cleanHTML(_ html: String, preserveLinks: Bool = false) -> String {
 
     text = HTMLCleaner.decodeEntities(text)
     text = HTMLCleaner.replace(HTMLCleaner.excessNewlines, in: text, with: "\n\n")
+
+    for (token, markdown) in converted.preservedLinks {
+        text = text.replacingOccurrences(of: token, with: markdown)
+    }
 
     return text.trimmingCharacters(in: .whitespacesAndNewlines)
 }

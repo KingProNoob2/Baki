@@ -8,6 +8,7 @@ struct MacThemesView: View {
     @State private var isLoading = false
     @State private var loaded = false
     @State private var loadFailed = false
+    @State private var reloadToken = 0
     @State private var selection: String?
     @State private var searchText = ""
 
@@ -28,14 +29,14 @@ struct MacThemesView: View {
 
     var body: some View {
         Group {
-            if !loaded && isLoading {
+            if !loaded || (subjects.isEmpty && isLoading) {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if subjects.isEmpty && loadFailed {
                 ContentUnavailableView {
                     Label("Předměty se nepodařilo načíst", systemImage: "exclamationmark.triangle")
                 } actions: {
-                    Button("Zkusit znovu") { Task { await load() } }
+                    Button("Zkusit znovu") { reloadToken &+= 1 }
                 }
             } else if subjects.isEmpty {
                 ContentUnavailableView(
@@ -58,11 +59,14 @@ struct MacThemesView: View {
         }
         .searchable(text: $searchText, prompt: "Hledat předmět")
         .onChange(of: selection) {
-            guard let selected = subjects.first(where: { $0.id == selection }) else { return }
+            guard let selected = subjects.first(where: { $0.id == selection }) else {
+                detail.reset()
+                return
+            }
             detail.show(id: selected.id, content: AnyView(MacSubjectThemesDetailView(subject: selected)))
         }
-        .focusedSceneValue(\.refreshAction, RefreshAction { Task { await load() } })
-        .task { await load() }
+        .focusedSceneValue(\.refreshAction, RefreshAction { reloadToken &+= 1 })
+        .task(id: reloadToken) { await load() }
     }
 
     private func subjectRow(_ subject: SubjectInfo) -> some View {
@@ -87,23 +91,29 @@ struct MacThemesView: View {
 
     private func load() async {
         isLoading = true
-        defer {
-            isLoading = false
-            loaded = true
-        }
+        defer { isLoading = false }
 
         do {
             let fetched = try await BakiClient.shared.fetchSubjects()
+            guard !Task.isCancelled else { return }
             subjects = fetched.sorted {
                 $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
             }
             loadFailed = false
-            if selection == nil, let first = subjects.first {
-                selection = first.id
-                detail.show(id: first.id, content: AnyView(MacSubjectThemesDetailView(subject: first)))
+            loaded = true
+            if let selection, let existing = subjects.first(where: { $0.id == selection }) {
+                detail.show(id: existing.id, content: AnyView(MacSubjectThemesDetailView(subject: existing)))
+            } else {
+                selection = subjects.first?.id
             }
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             if subjects.isEmpty { loadFailed = true }
+            loaded = true
         }
     }
 }
@@ -117,27 +127,40 @@ struct MacSubjectThemesDetailView: View {
     @State private var isLoading = false
     @State private var loaded = false
     @State private var loadFailed = false
+    @State private var reloadToken = 0
     @State private var sortOrder: ThemeSortOrder = SavedMode.load("themesSort", default: .newest)
+
+    private struct IdentifiedTheme: Identifiable {
+        let id: String
+        let theme: SubjectTheme
+    }
 
     private var title: String {
         let name = resolvedSubject?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return name.isEmpty ? subject.displayName : name
     }
 
-    private var displayedThemes: [SubjectTheme] {
-        ThemesFormat.sortedThemes(themes, order: sortOrder)
+    private var displayedThemes: [IdentifiedTheme] {
+        let sorted = ThemesFormat.sortedThemes(themes, order: sortOrder)
+        var seenCounts: [String: Int] = [:]
+        return sorted.map { item in
+            let base = "\(item.date)|\(item.hourCaption)|\(item.lessonLabel)|\(item.theme)|\(item.note)"
+            let count = seenCounts[base, default: 0]
+            seenCounts[base] = count + 1
+            return IdentifiedTheme(id: "\(base)#\(count)", theme: item)
+        }
     }
 
     var body: some View {
         Group {
-            if !loaded && isLoading {
+            if !loaded || (themes.isEmpty && isLoading) {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if themes.isEmpty && loadFailed {
                 ContentUnavailableView {
                     Label("Témata se nepodařilo načíst", systemImage: "exclamationmark.triangle")
                 } actions: {
-                    Button("Zkusit znovu") { Task { await load() } }
+                    Button("Zkusit znovu") { reloadToken &+= 1 }
                 }
             } else {
                 MacDetailForm {
@@ -165,8 +188,8 @@ struct MacSubjectThemesDetailView: View {
                         }
                     } else {
                         Section {
-                            ForEach(Array(displayedThemes.enumerated()), id: \.offset) { _, item in
-                                SubjectThemeRow(item: item)
+                            ForEach(displayedThemes) { entry in
+                                SubjectThemeRow(item: entry.theme)
                             }
                         } header: {
                             HStack {
@@ -187,23 +210,28 @@ struct MacSubjectThemesDetailView: View {
             }
         }
         .onChange(of: sortOrder) { SavedMode.save("themesSort", sortOrder) }
-        .task(id: subject.subjectID) { await load() }
+        .task(id: "\(subject.subjectID)|\(reloadToken)") { await load() }
     }
 
     private func load() async {
         isLoading = true
-        defer {
-            isLoading = false
-            loaded = true
-        }
+        defer { isLoading = false }
 
         do {
             let response = try await BakiClient.shared.fetchSubjectThemes(subjectId: subject.subjectID)
+            guard !Task.isCancelled else { return }
             resolvedSubject = response.subject
             themes = response.themes
             loadFailed = false
+            loaded = true
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             if themes.isEmpty { loadFailed = true }
+            loaded = true
         }
     }
 }

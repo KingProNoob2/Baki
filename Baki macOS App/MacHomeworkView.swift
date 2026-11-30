@@ -15,6 +15,7 @@ struct MacHomeworkView: View {
     @State private var store = HomeworkStore()
     @State private var mode: Mode = SavedMode.load("homework", default: .current)
     @State private var selection: String?
+    @State private var reloadToken = 0
 
     private var subtitle: String {
         switch store.pending.count {
@@ -34,7 +35,7 @@ struct MacHomeworkView: View {
                 ContentUnavailableView {
                     Label("Úkoly se nepodařilo načíst", systemImage: "exclamationmark.triangle")
                 } actions: {
-                    Button("Zkusit znovu") { Task { await store.load() } }
+                    Button("Zkusit znovu") { reloadToken &+= 1 }
                 }
             } else if store.homeworks.isEmpty {
                 ContentUnavailableView("Žádné úkoly", systemImage: "checklist")
@@ -57,16 +58,21 @@ struct MacHomeworkView: View {
         }
         .onChange(of: mode) { SavedMode.save("homework", mode) }
         .onChange(of: selection) {
-            guard let id = selection else { return }
+            guard let id = selection, store.homework(id: id) != nil else {
+                detail.reset()
+                return
+            }
             detail.show(id: id, content: AnyView(MacHomeworkDetail(store: store, homeworkID: id)))
         }
         .alert("Úkol se nepodařilo změnit", isPresented: $store.toggleFailed) {
             Button("OK", role: .cancel) {}
         }
-        .focusedSceneValue(\.refreshAction, RefreshAction { Task { await store.load() } })
-        .task {
-            guard !store.hasLoaded else { return }
+        .focusedSceneValue(\.refreshAction, RefreshAction { reloadToken &+= 1 })
+        .task(id: reloadToken) {
             await store.load()
+            if let selection, store.homework(id: selection) == nil {
+                self.selection = nil
+            }
         }
     }
 
@@ -111,7 +117,7 @@ struct MacHomeworkView: View {
                     .contentTransition(.symbolEffect(.replace))
             }
             .buttonStyle(.borderless)
-            .disabled(homework.isClosed)
+            .disabled(homework.isClosed || store.togglingIDs.contains(homework.id))
             .accessibilityLabel(homework.isDone ? "Označit jako nehotové" : "Označit jako hotové")
 
             VStack(alignment: .leading, spacing: 3) {

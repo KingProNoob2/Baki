@@ -305,13 +305,13 @@ struct TimetableCarouselView: View {
         }
         .task(id: lessonKeys) {
             guard settledKey != lessonKeys else { return }
-            settledKey = lessonKeys
 
             let target = Self.initialIndex(in: lessons)
             targetIndex = target
             if target == 0 {
                 selectedIndex = 0
                 isSettled = true
+                settledKey = lessonKeys
                 return
             }
 
@@ -323,6 +323,7 @@ struct TimetableCarouselView: View {
             try? await Task.sleep(for: .milliseconds(50))
             guard !Task.isCancelled else { return }
             isSettled = true
+            settledKey = lessonKeys
         }
         .onChange(of: scenePhase) {
             if scenePhase == .active {
@@ -403,7 +404,12 @@ struct MessagesCarouselView: View {
             .tabViewStyle(.page(indexDisplayMode: .never))
             .frame(height: 82)
 
-            CarouselPageIndicator(count: messages.count, selectedIndex: selectedIndex)
+            CarouselPageIndicator(count: messages.count, selectedIndex: min(selectedIndex, max(0, messages.count - 1)))
+        }
+        .onChange(of: messages.map(\.id)) {
+            if selectedIndex >= messages.count || selectedIndex < 0 {
+                selectedIndex = 0
+            }
         }
     }
 }
@@ -956,10 +962,7 @@ struct Overview: View {
 
     private func loadData() async {
         isLoading = true
-        defer {
-            isLoading = false
-            showsSkeleton = false
-        }
+        defer { isLoading = false }
 
         var anySucceeded = false
         var pendingMessageResults = 2
@@ -967,6 +970,7 @@ struct Overview: View {
         var notices: [KomensMessage]?
 
         await BakiClient.shared.ensureFreshSession()
+        guard !Task.isCancelled else { return }
 
         await withTaskGroup(of: LoadResult.self) { group in
             group.addTask { .marks(try? await BakiClient.shared.fetchMarks()) }
@@ -988,6 +992,10 @@ struct Overview: View {
             }
 
             for await result in group {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
                 switch result {
                 case .marks(let marks):
                     guard let marks else { break }
@@ -1030,6 +1038,8 @@ struct Overview: View {
             }
         }
 
+        guard !Task.isCancelled else { return }
+        showsSkeleton = false
         loadFailed = !anySucceeded
         if anySucceeded {
             lastLoadedAt = Date()

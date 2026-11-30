@@ -36,10 +36,16 @@ enum SchoolDirectory {
         return all.filter { !$0.name.isEmpty && $0.schoolCount > 0 }
     }
 
+    private static let pathSegmentAllowed: CharacterSet = {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/;?&#")
+        return allowed
+    }()
+
     static func schools(in municipality: Municipality) async throws -> [School] {
         // The server answers 404 for names with a dot, so only the part before it is sent.
         let name = municipality.name.split(separator: ".", maxSplits: 1).first.map(String.init) ?? municipality.name
-        guard let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else {
+        guard let encoded = name.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) else {
             throw APIError.invalidURL
         }
         struct Response: Decodable { let schools: [School]? }

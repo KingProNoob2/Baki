@@ -15,6 +15,7 @@ struct MacAbsenceView: View {
     @State private var isLoading = false
     @State private var loaded = false
     @State private var loadFailed = false
+    @State private var reloadToken = 0
     @State private var mode: Mode = SavedMode.load("absence", default: .days)
 
     private var days: [AbsenceDay] { response?.nonEmptyDays ?? [] }
@@ -31,7 +32,7 @@ struct MacAbsenceView: View {
                 ContentUnavailableView {
                     Label("Absenci se nepodařilo načíst", systemImage: "exclamationmark.triangle")
                 } actions: {
-                    Button("Zkusit znovu") { Task { await load() } }
+                    Button("Zkusit znovu") { reloadToken &+= 1 }
                 }
             } else if response == nil {
                 ProgressView()
@@ -56,11 +57,8 @@ struct MacAbsenceView: View {
             }
         }
         .onChange(of: mode) { SavedMode.save("absence", mode) }
-        .focusedSceneValue(\.refreshAction, RefreshAction { Task { await load() } })
-        .task {
-            guard response == nil else { return }
-            await load()
-        }
+        .focusedSceneValue(\.refreshAction, RefreshAction { reloadToken &+= 1 })
+        .task(id: reloadToken) { await load() }
     }
 
     private var subtitle: String {
@@ -85,7 +83,7 @@ struct MacAbsenceView: View {
                 } header: {
                     Text("Podle předmětů")
                 } footer: {
-                    if let threshold {
+                    if let threshold, threshold > 0 {
                         Text("Limit absence je \(threshold.formatted(.percent.precision(.fractionLength(0)))) hodin předmětu.")
                     }
                 }
@@ -122,8 +120,8 @@ struct MacAbsenceView: View {
     }
 
     private func subjectRow(_ subject: SubjectAbsence) -> some View {
-        let overLimit = threshold.map { subject.percentage >= $0 } ?? false
-        let nearLimit = threshold.map { subject.percentage >= $0 * 0.75 } ?? false
+        let overLimit = threshold.map { $0 > 0 && subject.percentage >= $0 } ?? false
+        let nearLimit = threshold.map { $0 > 0 && subject.percentage >= $0 * 0.75 } ?? false
         let color: Color = overLimit ? .red : (nearLimit ? .orange : .green)
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -188,17 +186,22 @@ struct MacAbsenceView: View {
 
     private func load() async {
         isLoading = true
-        defer {
-            isLoading = false
-            loaded = true
-        }
+        defer { isLoading = false }
         do {
             let fetched = try await BakiClient.shared.fetchAbsence()
+            guard !Task.isCancelled else { return }
             response = fetched
             loadFailed = false
+            loaded = true
             detail.show(id: "summary", content: AnyView(summaryPanel))
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             if response == nil { loadFailed = true }
+            loaded = true
         }
     }
 }

@@ -16,6 +16,19 @@ struct DuoEnvironment {
     ) -> Bool {
         horizontalSizeClass == .regular && verticalSizeClass == .regular
     }
+
+    static func isSplitAvailable(
+        horizontalSizeClass: UserInterfaceSizeClass?,
+        verticalSizeClass: UserInterfaceSizeClass?
+    ) -> Bool {
+        if #available(iOS 27.1, *) {
+            return isInnerDisplay(
+                horizontalSizeClass: horizontalSizeClass,
+                verticalSizeClass: verticalSizeClass
+            )
+        }
+        return false
+    }
 }
 
 /// Renders a split `ArrangementView` when iPhone Duo's inner display is expanded and `allowsDuoSplit` is enabled.
@@ -31,25 +44,21 @@ struct DuoAdaptiveSplit<Compact: View, Primary: View, Secondary: View>: View {
     @Environment(\.allowsDuoSplit) private var allowsDuoSplit
 
     private var usesDuoSplit: Bool {
-        allowsDuoSplit && DuoEnvironment.isInnerDisplay(
+        allowsDuoSplit && DuoEnvironment.isSplitAvailable(
             horizontalSizeClass: horizontalSizeClass,
             verticalSizeClass: verticalSizeClass
         )
     }
 
     var body: some View {
-        if usesDuoSplit {
-            if #available(iOS 27.1, *) {
-                ArrangementView {
-                    primary()
-                        .splitArrangementLayoutRatio(primaryRatio)
-                } secondary: {
-                    secondary()
-                }
-                .arrangementViewStyle(.split)
-            } else {
-                compact()
+        if usesDuoSplit, #available(iOS 27.1, *) {
+            ArrangementView {
+                primary()
+                    .splitArrangementLayoutRatio(primaryRatio)
+            } secondary: {
+                secondary()
             }
+            .arrangementViewStyle(.split)
         } else {
             compact()
         }
@@ -114,9 +123,9 @@ private struct DuoFloatingOverlay27_1<BaseContent: View, FloatingContent: View>:
     }
 
     var body: some View {
-        if isDuoContext {
-            content.overlay {
-                if isVisible {
+        content.overlay {
+            if isVisible {
+                if isDuoContext {
                     GeometryReader { proxy in
                         let reserved = proxy.reservedRegions(kind: .occlusion)
                             + proxy.reservedRegions(kind: .division)
@@ -127,15 +136,11 @@ private struct DuoFloatingOverlay27_1<BaseContent: View, FloatingContent: View>:
                             .padding(.bottom, edgeOffset.bottom)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
                     }
-                }
-            }
-        } else {
-            // Exact original layout for all non-Duo iPhones.
-            content.overlay(alignment: .bottomTrailing) {
-                if isVisible {
+                } else {
                     floatingContent()
                         .padding(.trailing, 20)
                         .padding(.bottom, 12)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                 }
             }
         }
@@ -255,6 +260,14 @@ enum DuoSheetPlacement {
 }
 
 #if os(iOS)
+private struct DuoConditionalRectClipShape: Shape {
+    let isActive: Bool
+
+    func path(in rect: CGRect) -> Path {
+        Path(isActive ? rect : rect.insetBy(dx: -10_000, dy: -10_000))
+    }
+}
+
 @available(iOS 27.1, *)
 private struct DuoHorizontalPagerClipModifier27_1: ViewModifier {
     @Environment(\.toolbarVerticalEdge) private var toolbarVerticalEdge
@@ -269,13 +282,9 @@ private struct DuoHorizontalPagerClipModifier27_1: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        if isDuoContext {
-            content
-                .scrollClipDisabled(false)
-                .clipShape(Rectangle())
-        } else {
-            content
-        }
+        content
+            .scrollClipDisabled(false)
+            .clipShape(DuoConditionalRectClipShape(isActive: isDuoContext))
     }
 }
 
@@ -286,12 +295,12 @@ private struct DuoSheetPlacementModifier: ViewModifier {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     func body(content: Content) -> some View {
-        if #available(iOS 27.0, *),
-           DuoEnvironment.isInnerDisplay(
-               horizontalSizeClass: horizontalSizeClass,
-               verticalSizeClass: verticalSizeClass
-           ) {
-            content.presentationPlacement(swiftUIPlacement)
+        if #available(iOS 27.0, *) {
+            let isInner = DuoEnvironment.isInnerDisplay(
+                horizontalSizeClass: horizontalSizeClass,
+                verticalSizeClass: verticalSizeClass
+            )
+            content.presentationPlacement(isInner ? swiftUIPlacement : .automatic)
         } else {
             content
         }

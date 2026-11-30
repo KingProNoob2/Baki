@@ -7,6 +7,7 @@ final class HomeworkStore {
     var hasLoaded = false
     var loadFailed = false
     var toggleFailed = false
+    var togglingIDs: Set<String> = []
 
     private var today: Date { Calendar.current.startOfDay(for: Date()) }
 
@@ -32,19 +33,25 @@ final class HomeworkStore {
 
     func load() async {
         isLoading = true
-        defer {
-            isLoading = false
-            hasLoaded = true
-        }
+        defer { isLoading = false }
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: Date())
         let from = calendar.date(byAdding: .day, value: -60, to: today) ?? today
         let to = calendar.date(byAdding: .day, value: 60, to: today) ?? today
         do {
-            homeworks = try await BakiClient.shared.fetchHomeworks(from: from, to: to)
+            let fetched = try await BakiClient.shared.fetchHomeworks(from: from, to: to)
+            guard !Task.isCancelled else { return }
+            homeworks = fetched
             loadFailed = false
+            hasLoaded = true
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             if homeworks.isEmpty { loadFailed = true }
+            hasLoaded = true
         }
     }
 
@@ -53,7 +60,11 @@ final class HomeworkStore {
     }
 
     func toggleDone(_ homework: Homework) async {
-        guard !homework.isClosed, let index = homeworks.firstIndex(where: { $0.id == homework.id }) else { return }
+        guard !homework.isClosed,
+              !togglingIDs.contains(homework.id),
+              let index = homeworks.firstIndex(where: { $0.id == homework.id }) else { return }
+        togglingIDs.insert(homework.id)
+        defer { togglingIDs.remove(homework.id) }
         let newValue = !homework.isDone
         withAnimation { homeworks[index].done = newValue }
         do {
@@ -92,7 +103,7 @@ struct HomeworkScreen: View {
     @State private var selectedHomeworkID: String?
 
     private var usesDuoSplit: Bool {
-        allowsDuoSplit && DuoEnvironment.isInnerDisplay(
+        allowsDuoSplit && DuoEnvironment.isSplitAvailable(
             horizontalSizeClass: horizontalSizeClass,
             verticalSizeClass: verticalSizeClass
         )
@@ -371,15 +382,6 @@ struct HomeworkDetailView: View {
             }
 
             Section("Podrobnosti") {
-                if let due = homework.dueDate {
-                    let info = DueLabel.describe(due, isPending: !homework.isDone && !homework.isClosed)
-                    LabeledContent {
-                        Text(info.text)
-                            .foregroundStyle(info.color)
-                    } label: {
-                        Label("Termín", systemImage: "calendar")
-                    }
-                }
                 if let start = homework.dateStart {
                     LabeledContent {
                         Text(BakiDate.formatCzechDate(start))

@@ -15,7 +15,9 @@ struct MacMarksView: View {
     @State private var subjects: [SubjectMarks] = []
     @State private var recent: [SubjectMark] = []
     @State private var isLoading = false
+    @State private var loaded = false
     @State private var loadFailed = false
+    @State private var reloadToken = 0
     @State private var mode: Mode = SavedMode.load("marks", default: .subjects)
     @State private var selection: String?
 
@@ -28,14 +30,14 @@ struct MacMarksView: View {
 
     var body: some View {
         Group {
-            if subjects.isEmpty && isLoading {
+            if !loaded || (subjects.isEmpty && isLoading) {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if subjects.isEmpty && loadFailed {
                 ContentUnavailableView {
                     Label("Známky se nepodařilo načíst", systemImage: "exclamationmark.triangle")
                 } actions: {
-                    Button("Zkusit znovu") { Task { await load() } }
+                    Button("Zkusit znovu") { reloadToken &+= 1 }
                 }
             } else if subjects.isEmpty {
                 ContentUnavailableView("Žádné známky", systemImage: "list.number")
@@ -58,8 +60,8 @@ struct MacMarksView: View {
         }
         .onChange(of: mode) { SavedMode.save("marks", mode) }
         .onChange(of: selection) { showSelectedMark() }
-        .focusedSceneValue(\.refreshAction, RefreshAction { Task { await load() } })
-        .task { await load() }
+        .focusedSceneValue(\.refreshAction, RefreshAction { reloadToken &+= 1 })
+        .task(id: reloadToken) { await load() }
     }
 
     private var list: some View {
@@ -82,9 +84,13 @@ struct MacMarksView: View {
                     }
                 }
             case .recent:
-                ForEach(recent) { item in
-                    recentRow(item)
-                        .tag(item.mark.id)
+                if recent.isEmpty {
+                    ContentUnavailableView("Žádné známky", systemImage: "list.number")
+                } else {
+                    ForEach(recent) { item in
+                        recentRow(item)
+                            .tag(item.mark.id)
+                    }
                 }
             }
         }
@@ -180,7 +186,10 @@ struct MacMarksView: View {
     // MARK: Data
 
     private func showSelectedMark() {
-        guard let id = selection else { return }
+        guard let id = selection else {
+            detail.reset()
+            return
+        }
         for item in subjects {
             if let mark = item.marks.first(where: { $0.id == id }) {
                 detail.show(
@@ -195,19 +204,31 @@ struct MacMarksView: View {
                 return
             }
         }
+        detail.reset()
     }
 
     private func load() async {
         isLoading = true
+        defer { isLoading = false }
         do {
             let response = try await BakiClient.shared.fetchMarks()
+            guard !Task.isCancelled else { return }
             subjects = response.subjects.map { MarksLogic.sortedNewestFirst($0) }
             recent = MarksLogic.makeRecentMarks(from: subjects)
             loadFailed = false
+            loaded = true
+            if selection != nil {
+                showSelectedMark()
+            }
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             if subjects.isEmpty { loadFailed = true }
+            loaded = true
         }
-        isLoading = false
     }
 }
 

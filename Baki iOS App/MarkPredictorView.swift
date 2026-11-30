@@ -349,13 +349,10 @@ struct MarkPredictorView: View {
     }
 
     private static func markGrade(_ mark: Mark) -> Double? {
-        if let direct = grade(mark.displayText) {
-            return direct
+        if let calc = mark.calculatedMarkText, let parsed = grade(calc) {
+            return parsed
         }
-        if let calc = mark.calculatedMarkText {
-            return grade(calc)
-        }
-        return nil
+        return grade(mark.displayText)
     }
 
     /// Numeric value of a grade; a trailing minus counts as half a grade worse ("2-" = 2.5),
@@ -365,14 +362,14 @@ struct MarkPredictorView: View {
             .replacingOccurrences(of: ",", with: ".")
         guard !trimmed.isEmpty else { return nil }
         if trimmed.hasSuffix("-") {
-            guard let value = Double(trimmed.dropLast()), (1...5).contains(value) else { return nil }
+            guard let value = Double(trimmed.dropLast()), (0...5).contains(value) else { return nil }
             return min(5, value + 0.5)
         }
         if let last = trimmed.last, "+*!".contains(last) {
-            guard let value = Double(trimmed.dropLast()), (1...5).contains(value) else { return nil }
+            guard let value = Double(trimmed.dropLast()), (0...5).contains(value) else { return nil }
             return value
         }
-        guard let value = Double(trimmed), (1...5).contains(value) else { return nil }
+        guard let value = Double(trimmed), (0...5).contains(value) else { return nil }
         return value
     }
 }

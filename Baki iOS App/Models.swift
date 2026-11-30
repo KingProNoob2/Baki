@@ -661,11 +661,117 @@ struct SubjectAbsence: Decodable, Identifiable {
     }
 }
 
+struct UserEnabledModule: Decodable, Identifiable, Hashable {
+    let module: String
+    let rights: [String]
+
+    var id: String { module }
+
+    var displayName: String {
+        switch module {
+        case "Komens": return "Komens"
+        case "Marks": return "Známky"
+        case "Timetable": return "Rozvrh"
+        case "Absence": return "Absence"
+        case "Homeworks": return "Úkoly"
+        case "Subjects": return "Předměty"
+        case "Substitutions": return "Suplování"
+        case "Events": return "Akce"
+        case "Gdpr": return "GDPR"
+        case "Campaign": return "Informační kanál"
+        case "Documents": return "Dokumenty"
+        default: return module
+        }
+    }
+
+    var systemImage: String {
+        switch module {
+        case "Komens": return "envelope"
+        case "Marks": return "list.number"
+        case "Timetable": return "calendar"
+        case "Absence": return "person.badge.clock"
+        case "Homeworks": return "checklist"
+        case "Subjects": return "book.pages"
+        case "Substitutions": return "arrow.triangle.2.circlepath"
+        case "Events": return "sparkles"
+        case "Gdpr": return "hand.raised"
+        case "Campaign": return "megaphone"
+        case "Documents": return "doc.text"
+        default: return "square.grid.2x2"
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case module = "Module"
+        case rights = "Rights"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.module = ((try? c.decodeIfPresent(String.self, forKey: .module)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.rights = ((try? c.decodeIfPresent([String].self, forKey: .rights)) ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+}
+
+struct UserActualSemester: Decodable, Hashable {
+    let semesterId: String?
+    let from: String?
+    let to: String?
+
+    var displayTitle: String? {
+        let trimmed = semesterId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : "\(trimmed). pololetí"
+    }
+
+    @MainActor
+    var dateRangeText: String? {
+        let start = from.map { BakiDate.formatCzechDate($0) }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let end = to.map { BakiDate.formatCzechDate($0) }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !start.isEmpty && !end.isEmpty {
+            return "\(start) – \(end)"
+        }
+        if !start.isEmpty { return "Od \(start)" }
+        if !end.isEmpty { return "Do \(end)" }
+        return nil
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case semesterId = "SemesterId"
+        case from = "From"
+        case to = "To"
+    }
+}
+
+struct UserSettingModules: Decodable, Hashable {
+    struct Common: Decodable, Hashable {
+        let actualSemester: UserActualSemester?
+
+        enum CodingKeys: String, CodingKey {
+            case actualSemester = "ActualSemester"
+        }
+    }
+
+    let common: Common?
+
+    enum CodingKeys: String, CodingKey {
+        case common = "Common"
+    }
+}
+
 struct UserInfo: Decodable {
+    let userUID: String?
     let fullName: String?
     let schoolOrganizationName: String?
+    let schoolType: String?
+    let userType: String?
     let userTypeText: String?
+    let studyYear: Int?
     let schoolClass: HomeworkRef?
+    let enabledModules: [UserEnabledModule]
+    let settingModules: UserSettingModules?
 
     var schoolName: String? {
         let name = schoolOrganizationName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -678,16 +784,65 @@ struct UserInfo: Decodable {
         return full.split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? full
     }
 
+    var trimmedFullName: String? {
+        let full = fullName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return full.isEmpty ? nil : full
+    }
+
+    var trimmedSchoolType: String? {
+        let value = schoolType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return value.isEmpty ? nil : value
+    }
+
+    var trimmedUserUID: String? {
+        let value = userUID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return value.isEmpty ? nil : value
+    }
+
     var className: String? {
         let name = (schoolClass?.abbrev ?? schoolClass?.name)?.trimmingCharacters(in: .whitespacesAndNewlines)
         return name?.isEmpty == false ? name : nil
     }
 
+    var fullClassName: String? {
+        let full = schoolClass?.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !full.isEmpty { return full }
+        return className
+    }
+
+    var actualSemester: UserActualSemester? {
+        settingModules?.common?.actualSemester
+    }
+
+    var activeModules: [UserEnabledModule] {
+        enabledModules.filter { !$0.module.isEmpty && !$0.rights.isEmpty }
+    }
+
     enum CodingKeys: String, CodingKey {
+        case userUID = "UserUID"
         case fullName = "FullName"
         case schoolOrganizationName = "SchoolOrganizationName"
+        case schoolType = "SchoolType"
+        case userType = "UserType"
         case userTypeText = "UserTypeText"
+        case studyYear = "StudyYear"
         case schoolClass = "Class"
+        case enabledModules = "EnabledModules"
+        case settingModules = "SettingModules"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.userUID = try? c.decodeIfPresent(String.self, forKey: .userUID)
+        self.fullName = try? c.decodeIfPresent(String.self, forKey: .fullName)
+        self.schoolOrganizationName = try? c.decodeIfPresent(String.self, forKey: .schoolOrganizationName)
+        self.schoolType = try? c.decodeIfPresent(String.self, forKey: .schoolType)
+        self.userType = try? c.decodeIfPresent(String.self, forKey: .userType)
+        self.userTypeText = try? c.decodeIfPresent(String.self, forKey: .userTypeText)
+        self.studyYear = try? c.decodeIfPresent(Int.self, forKey: .studyYear)
+        self.schoolClass = try? c.decodeIfPresent(HomeworkRef.self, forKey: .schoolClass)
+        self.enabledModules = (try? c.decodeIfPresent([UserEnabledModule].self, forKey: .enabledModules)) ?? []
+        self.settingModules = try? c.decodeIfPresent(UserSettingModules.self, forKey: .settingModules)
     }
 }
 

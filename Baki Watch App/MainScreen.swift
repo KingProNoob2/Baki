@@ -42,12 +42,8 @@ struct RootView: View {
             return
         }
 
-        let success = await BakiClient.shared.refreshSession()
-        if success || CredentialStorage.hasValidSession {
-            authState = .authenticated
-        } else {
-            authState = .unauthenticated
-        }
+        await BakiClient.shared.ensureFreshSession()
+        authState = CredentialStorage.hasValidSession ? .authenticated : .unauthenticated
     }
 }
 

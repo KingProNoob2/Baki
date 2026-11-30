@@ -26,6 +26,7 @@ struct BakiPhoneApp: App {
     @UIApplicationDelegateAdaptor(BakiAppDelegate.self) private var appDelegate
     #endif
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage(AppAppearance.storageKey) private var appearance: AppAppearance = .system
 
     var body: some Scene {
         WindowGroup {
@@ -33,9 +34,11 @@ struct BakiPhoneApp: App {
             RootView { MacMainView() }
                 .formStyle(.grouped)
                 .frame(minWidth: 980, minHeight: 620)
+                .preferredColorScheme(appearance.colorScheme)
             #else
             RootView { MainTabView() }
                 .formStyle(.grouped)
+                .preferredColorScheme(appearance.colorScheme)
                 .onChange(of: scenePhase) { _, newPhase in
                     switch newPhase {
                     case .background:
@@ -46,6 +49,7 @@ struct BakiPhoneApp: App {
                     case .active:
                         NotificationService.shared.startForegroundPolling()
                         Task {
+                            await PushService.shared.syncIfNeeded()
                             await NotificationService.shared.refreshAuthorizationStatus()
                             await NotificationService.shared.checkOnForegroundIfStale()
                         }
@@ -62,6 +66,7 @@ struct BakiPhoneApp: App {
         #if os(macOS)
         Settings {
             MacSettingsView()
+                .preferredColorScheme(appearance.colorScheme)
         }
         #endif
     }

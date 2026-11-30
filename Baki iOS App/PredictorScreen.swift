@@ -18,7 +18,7 @@ struct PredictorScreen: View {
 
     var body: some View {
         Group {
-            if !loaded && isLoading {
+            if !loaded || (subjects.isEmpty && isLoading) {
                 ProgressView()
             } else if subjects.isEmpty && loadFailed {
                 ContentUnavailableView {
@@ -98,16 +98,21 @@ struct PredictorScreen: View {
 
     private func load() async {
         isLoading = true
-        defer {
-            isLoading = false
-            loaded = true
-        }
+        defer { isLoading = false }
         do {
             let response = try await BakiClient.shared.fetchMarks()
+            guard !Task.isCancelled else { return }
             subjects = response.subjects.filter(\.canPredict)
             loadFailed = false
+            loaded = true
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             if subjects.isEmpty { loadFailed = true }
+            loaded = true
         }
     }
 }

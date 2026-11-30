@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"log"
@@ -74,19 +75,35 @@ func NewWatcher(reg Registration, apns *APNs, dataDir string, devices func(id st
 }
 
 func (w *Watcher) save() {
-	writeJSONAtomic(w.path, w.state)
+	if err := writeJSONAtomic(w.path, w.state); err != nil {
+		w.logf("save state: %v", err)
+	}
 }
 
 func (w *Watcher) Run(ctx context.Context, every time.Duration) {
-	w.check(ctx)
-	t := time.NewTicker(every)
-	defer t.Stop()
+	authBackoff := time.Duration(0)
+	nextDelay := func(err error) time.Duration {
+		if errors.Is(err, errAuthFailed) {
+			if authBackoff == 0 {
+				authBackoff = max(every, 5*time.Minute)
+			} else {
+				authBackoff = min(authBackoff*2, time.Hour)
+			}
+			return authBackoff
+		}
+		authBackoff = 0
+		return every
+	}
+
+	delay := nextDelay(w.check(ctx))
 	for {
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-t.C:
-			w.check(ctx)
+		case <-timer.C:
+			delay = nextDelay(w.check(ctx))
 		}
 	}
 }
@@ -97,57 +114,77 @@ func (w *Watcher) logf(format string, args ...any) {
 
 // send pushes to every device of the account. It reports success if at least one delivery worked
 // (or there is nobody to notify), so an item isn't retried forever because one phone is gone.
-func (w *Watcher) send(title, message, route string) bool {
+func (w *Watcher) send(ctx context.Context, title, message, route string) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	devices := w.devices(w.reg.ID)
 	if len(devices) == 0 {
 		return true
 	}
 	delivered := false
 	for _, d := range devices {
-		switch err := w.apns.Send(d, title, message, route); err {
-		case nil:
+		if ctx.Err() != nil {
+			return delivered
+		}
+		err := w.apns.Send(ctx, d, title, message, route)
+		switch {
+		case err == nil:
 			delivered = true
-		case errDeadToken:
+		case errors.Is(err, errDeadToken):
 			w.dropDead(w.reg.ID, d.Token)
-		default:
+		case ctx.Err() == nil:
 			w.logf("push failed: %v", err)
 		}
 	}
 	return delivered
 }
 
-func (w *Watcher) check(ctx context.Context) {
+func (w *Watcher) check(ctx context.Context) error {
+	var authErr error
 	if w.reg.Marks && ctx.Err() == nil {
 		if r, err := w.client.Marks(ctx); err != nil {
 			if ctx.Err() == nil {
 				w.logf("marks: %v", err)
 			}
+			if errors.Is(err, errAuthFailed) {
+				authErr = err
+			}
 		} else {
-			w.processMarks(r)
+			w.processMarks(ctx, r)
 		}
 	}
-	if w.reg.Komens && ctx.Err() == nil {
+	if authErr == nil && w.reg.Komens && ctx.Err() == nil {
 		if m, err := w.client.Messages(ctx, "received"); err != nil {
 			if ctx.Err() == nil {
 				w.logf("komens: %v", err)
 			}
+			if errors.Is(err, errAuthFailed) {
+				authErr = err
+			}
 		} else {
-			w.processMessages(m, &w.state.Komens, "Komens", "komens", true)
+			w.processMessages(ctx, m, &w.state.Komens, "Komens", "komens", true)
 		}
 	}
-	if w.reg.Noticeboard && ctx.Err() == nil {
+	if authErr == nil && w.reg.Noticeboard && ctx.Err() == nil {
 		if m, err := w.client.Messages(ctx, "noticeboard"); err != nil {
 			if ctx.Err() == nil {
 				w.logf("noticeboard: %v", err)
 			}
+			if errors.Is(err, errAuthFailed) {
+				authErr = err
+			}
 		} else {
-			w.processMessages(m, &w.state.Noticeboard, "Nástěnka", "noticeboard", false)
+			w.processMessages(ctx, m, &w.state.Noticeboard, "Nástěnka", "noticeboard", false)
 		}
 	}
-	if w.reg.Timetable && ctx.Err() == nil {
-		w.processTimetable(ctx)
+	if authErr == nil && w.reg.Timetable && ctx.Err() == nil {
+		if err := w.processTimetable(ctx); errors.Is(err, errAuthFailed) {
+			authErr = err
+		}
 	}
 	w.save()
+	return authErr
 }
 
 // diffNew returns the ids not in *seen and updates *seen. Only ids that were delivered are
@@ -168,7 +205,7 @@ func diffNew(seen *map[string]bool, ids []string, deliver func(id string) bool) 
 	}
 }
 
-func (w *Watcher) processMarks(r *MarksResponse) {
+func (w *Watcher) processMarks(ctx context.Context, r *MarksResponse) {
 	type item struct {
 		subject string
 		mark    Mark
@@ -188,11 +225,11 @@ func (w *Watcher) processMarks(r *MarksResponse) {
 			body = strings.TrimSpace(it.mark.Theme)
 		}
 		body = truncateRunes(body, 240)
-		return w.send(fmt.Sprintf("%s: %s", it.subject, it.mark.MarkText), body, "marks")
+		return w.send(ctx, fmt.Sprintf("%s: %s", it.subject, it.mark.MarkText), body, "marks")
 	})
 }
 
-func (w *Watcher) processMessages(msgs []Message, seen *map[string]bool, label, route string, skipRead bool) {
+func (w *Watcher) processMessages(ctx context.Context, msgs []Message, seen *map[string]bool, label, route string, skipRead bool) {
 	byID := map[string]Message{}
 	var ids []string
 	for _, m := range msgs {
@@ -220,11 +257,11 @@ func (w *Watcher) processMessages(msgs []Message, seen *map[string]bool, label, 
 			body += " · " + preview
 		}
 		body = truncateRunes(body, 240)
-		return w.send(title, body, route)
+		return w.send(ctx, title, body, route)
 	})
 }
 
-func (w *Watcher) processTimetable(ctx context.Context) {
+func (w *Watcher) processTimetable(ctx context.Context) error {
 	now := time.Now()
 	var weeks []*TimetableResponse
 	for _, d := range []time.Time{now, now.AddDate(0, 0, 7)} {
@@ -233,7 +270,7 @@ func (w *Watcher) processTimetable(ctx context.Context) {
 			if ctx.Err() == nil {
 				w.logf("timetable: %v", err)
 			}
-			return
+			return err
 		}
 		weeks = append(weeks, r)
 	}
@@ -269,7 +306,7 @@ func (w *Watcher) processTimetable(ctx context.Context) {
 				if desc == "" {
 					desc = strings.TrimSpace(a.Change.ChangeType)
 				}
-				id := fmt.Sprintf("%s|%d|%s", date, a.HourID, desc)
+				id := fmt.Sprintf("%s|%d|%s|%s|%s", date, a.HourID, a.SubjectID, strings.TrimSpace(a.Change.ChangeType), desc)
 				name := subjects[a.SubjectID]
 				if name == "" {
 					name = "Hodina"
@@ -280,7 +317,7 @@ func (w *Watcher) processTimetable(ctx context.Context) {
 		}
 	}
 	diffNew(&w.state.Changes, ids, func(id string) bool {
-		return w.send("Změna v rozvrhu", byID[id], "timetable")
+		return w.send(ctx, "Změna v rozvrhu", byID[id], "timetable")
 	})
 	// Drop changes for days that are over, so the state doesn't grow forever.
 	for id := range w.state.Changes {
@@ -288,4 +325,5 @@ func (w *Watcher) processTimetable(ctx context.Context) {
 			delete(w.state.Changes, id)
 		}
 	}
+	return nil
 }

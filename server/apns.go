@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/sha256"
@@ -90,7 +91,7 @@ func (a *APNs) token() (string, error) {
 // errDeadToken means Apple says the device token is no longer valid and should be dropped.
 var errDeadToken = fmt.Errorf("device token is no longer valid")
 
-func (a *APNs) Send(d Device, title, body, route string) error {
+func (a *APNs) Send(ctx context.Context, d Device, title, body, route string) error {
 	jwt, err := a.token()
 	if err != nil {
 		return err
@@ -111,7 +112,7 @@ func (a *APNs) Send(d Device, title, body, route string) error {
 		root["route"] = route
 	}
 	payload, _ := json.Marshal(root)
-	req, err := http.NewRequest("POST", "https://"+host+"/3/device/"+d.Token, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, "POST", "https://"+host+"/3/device/"+d.Token, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
@@ -130,8 +131,16 @@ func (a *APNs) Send(d Device, title, body, route string) error {
 	var reason struct {
 		Reason string `json:"reason"`
 	}
-	data, _ := io.ReadAll(resp.Body)
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 	_ = json.Unmarshal(data, &reason)
+	if reason.Reason == "ExpiredProviderToken" {
+		a.mu.Lock()
+		if a.jwt == jwt {
+			a.jwt = ""
+			a.jwtMade = time.Time{}
+		}
+		a.mu.Unlock()
+	}
 	if resp.StatusCode == http.StatusGone || reason.Reason == "BadDeviceToken" || reason.Reason == "Unregistered" || reason.Reason == "DeviceTokenNotForTopic" {
 		return errDeadToken
 	}

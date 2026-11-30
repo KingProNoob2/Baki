@@ -132,6 +132,7 @@ struct TimetableScreen: View {
     @State private var weeks: [Int: TimetableResponse] = TimetableLogic.initialWeeks()
     @State private var weekVersions: [Int: Int] = [:]
     @State private var loadedWeeks: Set<Int> = []
+    @State private var failedWeeks: Set<Int> = []
     /// Mirrors !isShowingToday but changes inside withAnimation, so only the toolbar animates.
     @State private var showsTodayButton = false
     @State private var selectedLesson: SelectedLesson?
@@ -158,7 +159,7 @@ struct TimetableScreen: View {
     }
 
     private var usesDuoSplit: Bool {
-        allowsDuoSplit && DuoEnvironment.isInnerDisplay(
+        allowsDuoSplit && DuoEnvironment.isSplitAvailable(
             horizontalSizeClass: horizontalSizeClass,
             verticalSizeClass: verticalSizeClass
         )
@@ -280,8 +281,11 @@ struct TimetableScreen: View {
     }
 
     private var resolvedSelectedLesson: SelectedLesson? {
-        if let selectedLesson {
-            return selectedLesson
+        if let selectedLesson,
+           let currentTimetable = weeks[weekOffset],
+           let currentDay = currentTimetable.days.first(where: { $0.id == selectedLesson.day.id }),
+           let currentAtom = TimetableLogic.lessons(in: currentDay).first(where: { $0.id == selectedLesson.atom.id }) {
+            return SelectedLesson(day: currentDay, atom: currentAtom, timetable: currentTimetable)
         }
         guard usesDuoSplit,
               let timetable = weeks[weekOffset],
@@ -308,6 +312,16 @@ struct TimetableScreen: View {
 
         if timetable == nil && !loadedWeeks.contains(weekOffset) {
             TimetableSkeleton()
+        } else if days.isEmpty && failedWeeks.contains(weekOffset) {
+            ContentUnavailableView {
+                Label("Rozvrh se nepodařilo načíst", systemImage: "exclamationmark.triangle")
+            } actions: {
+                Button("Zkusit znovu") {
+                    failedWeeks.remove(weekOffset)
+                    loadedWeeks.remove(weekOffset)
+                    Task { await loadTimetable(offset: weekOffset) }
+                }
+            }
         } else if days.isEmpty {
             ContentUnavailableView("Žádný rozvrh", systemImage: "calendar")
                 .refreshable { await loadTimetable(offset: weekOffset) }
@@ -350,12 +364,14 @@ struct TimetableScreen: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 0) {
                     ForEach(days, id: \.dayOfWeek) { day in
+                        let resolved = usesDuoSplit ? resolvedSelectedLesson : nil
                         EquatableDayPage(
                             dayID: day.id,
                             weekOffset: weekOffset,
                             version: version,
                             minuteBucket: minuteBucket,
-                            selectedLessonID: usesDuoSplit ? selectedLesson?.atom.id : nil
+                            usesDuoSplit: usesDuoSplit,
+                            selectedLessonID: resolved?.day.id == day.id ? resolved?.atom.id : nil
                         ) {
                             dayCardColumn(day, timetable: timetable, now: now)
                                 .padding(.horizontal, 8)
@@ -464,7 +480,7 @@ struct TimetableScreen: View {
             .background(Color(.secondarySystemGroupedBackground))
             .clipShape(.rect(cornerRadius: 26, style: .continuous))
 
-            if TimetableLogic.isToday(day), !lessons.isEmpty, statuses.values.allSatisfy({ $0 == .past }) {
+            if TimetableLogic.isToday(day), !lessons.isEmpty, !statuses.isEmpty, statuses.values.allSatisfy({ $0 == .past }) {
                 Text("Vyučování pro dnešek skončilo.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -645,14 +661,24 @@ struct TimetableScreen: View {
     private func loadTimetable(offset: Int) async {
         let updatesCache = offset == TimetableLogic.todayWeekOffset
         let date = offset == 0 ? nil : TimetableLogic.weekInterval(for: offset)?.start
-        let response = try? await BakiClient.shared.fetchTimetable(date: date, updatesCache: updatesCache)
-
-        guard !Task.isCancelled else { return }
-        if let response {
+        do {
+            let response = try await BakiClient.shared.fetchTimetable(date: date, updatesCache: updatesCache)
+            guard !Task.isCancelled else { return }
             weeks[offset] = response
             weekVersions[offset, default: 0] += 1
+            failedWeeks.remove(offset)
+            loadedWeeks.insert(offset)
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
+        } catch {
+            guard !Task.isCancelled else { return }
+            if weeks[offset] == nil {
+                failedWeeks.insert(offset)
+            }
+            loadedWeeks.insert(offset)
         }
-        loadedWeeks.insert(offset)
     }
 
     private func dayName(for day: Day) -> String {
@@ -1054,6 +1080,7 @@ private struct EquatableDayPage<Content: View>: View, Equatable {
     let weekOffset: Int
     let version: Int
     let minuteBucket: Int
+    let usesDuoSplit: Bool
     let selectedLessonID: String?
     let content: () -> Content
 
@@ -1062,6 +1089,7 @@ private struct EquatableDayPage<Content: View>: View, Equatable {
             && lhs.weekOffset == rhs.weekOffset
             && lhs.version == rhs.version
             && lhs.minuteBucket == rhs.minuteBucket
+            && lhs.usesDuoSplit == rhs.usesDuoSplit
             && lhs.selectedLessonID == rhs.selectedLessonID
     }
 

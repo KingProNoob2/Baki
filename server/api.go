@@ -11,15 +11,16 @@ import (
 var hexToken = regexp.MustCompile(`^[0-9a-fA-F]{32,200}$`)
 
 type registerRequest struct {
-	SchoolURL   string `json:"school_url"`
-	Username    string `json:"username"`
-	Password    string `json:"password"`
-	DeviceToken string `json:"device_token"`
-	Sandbox     bool   `json:"sandbox"`
-	Marks       bool   `json:"marks"`
-	Komens      bool   `json:"komens"`
-	Noticeboard bool   `json:"noticeboard"`
-	Timetable   bool   `json:"timetable"`
+	SchoolURL           string `json:"school_url"`
+	Username            string `json:"username"`
+	Password            string `json:"password"`
+	DeviceToken         string `json:"device_token"`
+	PreviousDeviceToken string `json:"previous_device_token"`
+	Sandbox             bool   `json:"sandbox"`
+	Marks               bool   `json:"marks"`
+	Komens              bool   `json:"komens"`
+	Noticeboard         bool   `json:"noticeboard"`
+	Timetable           bool   `json:"timetable"`
 }
 
 func newAPI(cfg *Config, mgr *Manager) http.Handler {
@@ -48,32 +49,47 @@ func newAPI(cfg *Config, mgr *Manager) http.Handler {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
+		schoolURL, err := validateSchoolURL(r.Context(), req.SchoolURL)
+		if err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
 		// Check the login first so a typo is reported to the app right away.
-		if err := NewClient(req.SchoolURL, req.Username, req.Password).authenticate(r.Context()); err != nil {
+		if err := NewClient(schoolURL, req.Username, req.Password).authenticate(r.Context()); err != nil {
 			http.Error(w, "Bakaláři login failed", http.StatusForbidden)
 			return
 		}
-		mgr.Register(Registration{
-			SchoolURL:   req.SchoolURL,
+		if err := mgr.Register(Registration{
+			SchoolURL:   schoolURL,
 			Username:    req.Username,
 			Password:    req.Password,
 			Marks:       req.Marks,
 			Komens:      req.Komens,
 			Noticeboard: req.Noticeboard,
 			Timetable:   req.Timetable,
-		}, Device{Token: strings.ToLower(req.DeviceToken), Sandbox: req.Sandbox})
+		}, Device{Token: strings.ToLower(req.DeviceToken), Sandbox: req.Sandbox}); err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
 	mux.HandleFunc("POST /v1/update", authed(func(w http.ResponseWriter, r *http.Request) {
 		var req registerRequest
 		if json.NewDecoder(r.Body).Decode(&req) != nil || req.SchoolURL == "" || req.Username == "" ||
-			!hexToken.MatchString(req.DeviceToken) {
+			!hexToken.MatchString(req.DeviceToken) ||
+			(req.PreviousDeviceToken != "" && !hexToken.MatchString(req.PreviousDeviceToken)) {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		if !mgr.Update(req.SchoolURL, req.Username, req.Marks, req.Komens, req.Noticeboard, req.Timetable,
-			Device{Token: strings.ToLower(req.DeviceToken), Sandbox: req.Sandbox}) {
+		schoolURL, err := normalizeSchoolURL(req.SchoolURL)
+		if err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if !mgr.Update(schoolURL, req.Username, req.Marks, req.Komens, req.Noticeboard, req.Timetable,
+			Device{Token: strings.ToLower(req.DeviceToken), Sandbox: req.Sandbox},
+			strings.ToLower(req.PreviousDeviceToken)) {
 			http.Error(w, "not registered", http.StatusNotFound)
 			return
 		}
@@ -82,11 +98,17 @@ func newAPI(cfg *Config, mgr *Manager) http.Handler {
 
 	mux.HandleFunc("POST /v1/unregister", authed(func(w http.ResponseWriter, r *http.Request) {
 		var req registerRequest
-		if json.NewDecoder(r.Body).Decode(&req) != nil || req.SchoolURL == "" || req.Username == "" || req.DeviceToken == "" {
+		if json.NewDecoder(r.Body).Decode(&req) != nil || req.SchoolURL == "" || req.Username == "" ||
+			!hexToken.MatchString(req.DeviceToken) {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		mgr.Unregister(req.SchoolURL, req.Username, strings.ToLower(req.DeviceToken))
+		schoolURL, err := normalizeSchoolURL(req.SchoolURL)
+		if err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		mgr.Unregister(schoolURL, req.Username, strings.ToLower(req.DeviceToken))
 		w.WriteHeader(http.StatusNoContent)
 	}))
 

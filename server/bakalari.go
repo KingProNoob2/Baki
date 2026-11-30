@@ -3,14 +3,88 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 )
+
+const maxBakalariBodyBytes = 10 << 20
+
+var errAuthFailed = errors.New("authentication failed")
+
+func normalizeSchoolURL(raw string) (string, error) {
+	base := strings.TrimSpace(raw)
+	if base == "" {
+		return "", fmt.Errorf("empty school url")
+	}
+	if !strings.Contains(base, "://") {
+		base = "https://" + base
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return "", err
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", fmt.Errorf("unsupported scheme %q", u.Scheme)
+	}
+	if u.User != nil || u.Hostname() == "" {
+		return "", fmt.Errorf("invalid host in school url")
+	}
+	u.Host = strings.ToLower(u.Host)
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = ""
+	u.RawQuery = ""
+	u.Fragment = ""
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+func isBlockedIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsUnspecified() ||
+		addr.IsMulticast()
+}
+
+func validateSchoolURL(ctx context.Context, raw string) (string, error) {
+	normalized, err := normalizeSchoolURL(raw)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(normalized)
+	if err != nil {
+		return "", err
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return "", fmt.Errorf("blocked host %q", host)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if isBlockedIP(addr) {
+			return "", fmt.Errorf("blocked ip %q", host)
+		}
+		return normalized, nil
+	}
+	if ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host); err == nil {
+		for _, ip := range ips {
+			if isBlockedIP(ip) {
+				return "", fmt.Errorf("blocked resolved ip for %q", host)
+			}
+		}
+	}
+	return normalized, nil
+}
 
 // Client talks to one school's Bakaláři API and keeps its token fresh.
 type Client struct {
@@ -23,12 +97,15 @@ type Client struct {
 }
 
 func NewClient(schoolURL, username, password string) *Client {
-	base := strings.TrimSpace(schoolURL)
-	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
-		base = "https://" + base
+	base, err := normalizeSchoolURL(schoolURL)
+	if err != nil {
+		base = strings.TrimRight(strings.TrimSpace(schoolURL), "/")
+		if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+			base = "https://" + base
+		}
 	}
 	return &Client{
-		base:     strings.TrimRight(base, "/"),
+		base:     base,
 		username: username,
 		password: password,
 		http:     &http.Client{Timeout: 20 * time.Second},
@@ -47,7 +124,10 @@ func (c *Client) tokenRequest(ctx context.Context, form url.Values) error {
 		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxBakalariBodyBytes))
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return fmt.Errorf("%w: HTTP %d", errAuthFailed, resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("login: HTTP %d", resp.StatusCode)
 	}
@@ -75,6 +155,7 @@ func (c *Client) authenticate(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		c.refreshToken = ""
 	}
 	return c.tokenRequest(ctx, url.Values{"grant_type": {"password"}, "username": {c.username}, "password": {c.password}})
 }
@@ -94,7 +175,7 @@ func (c *Client) get(ctx context.Context, path, method string, out any) error {
 			return 0, nil, err
 		}
 		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxBakalariBodyBytes))
 		return resp.StatusCode, body, err
 	}
 
@@ -105,10 +186,15 @@ func (c *Client) get(ctx context.Context, path, method string, out any) error {
 	}
 	status, body, err := do()
 	if err == nil && status == http.StatusUnauthorized {
+		c.bearer = ""
 		if err = c.authenticate(ctx); err != nil {
 			return err
 		}
 		status, body, err = do()
+		if err == nil && status == http.StatusUnauthorized {
+			c.bearer = ""
+			return fmt.Errorf("%s: %w (HTTP %d)", path, errAuthFailed, status)
+		}
 	}
 	if err != nil {
 		return err

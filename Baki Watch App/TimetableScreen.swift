@@ -6,6 +6,7 @@ struct TimetableScreen: View {
     @State private var weekOffset = Self.todayWeekOffset
     @State private var weeks: [Int: TimetableResponse] = Self.initialWeeks()
     @State private var loadedWeeks: Set<Int> = []
+    @State private var failedWeeks: Set<Int> = []
     @State private var expandedDays: Set<String> = []
     @State private var pagerSettled = false
 
@@ -54,6 +55,12 @@ struct TimetableScreen: View {
 
         if timetable == nil && !loadedWeeks.contains(offset) {
             TimetableSkeleton()
+        } else if days.isEmpty && failedWeeks.contains(offset) {
+            WatchErrorView(message: "Rozvrh se nepodařilo načíst") {
+                failedWeeks.remove(offset)
+                loadedWeeks.remove(offset)
+                Task { await loadTimetable(offset: offset) }
+            }
         } else {
             List {
                 Section {
@@ -262,13 +269,23 @@ struct TimetableScreen: View {
     private func loadTimetable(offset: Int) async {
         let updatesCache = offset == Self.todayWeekOffset
         let date = offset == 0 ? nil : Self.weekInterval(for: offset)?.start
-        let response = try? await BakiClient.shared.fetchTimetable(date: date, updatesCache: updatesCache)
-
-        guard !Task.isCancelled else { return }
-        if let response {
+        do {
+            let response = try await BakiClient.shared.fetchTimetable(date: date, updatesCache: updatesCache)
+            guard !Task.isCancelled else { return }
             weeks[offset] = response
+            failedWeeks.remove(offset)
+            loadedWeeks.insert(offset)
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
+        } catch {
+            guard !Task.isCancelled else { return }
+            if weeks[offset] == nil {
+                failedWeeks.insert(offset)
+            }
+            loadedWeeks.insert(offset)
         }
-        loadedWeeks.insert(offset)
     }
 
     private static var todayWeekOffset: Int {

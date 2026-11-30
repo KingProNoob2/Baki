@@ -138,7 +138,7 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         guard !didRegisterBackgroundTask else { return }
         didRegisterBackgroundTask = true
 
-        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.refreshTaskIdentifier, using: nil) { task in
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.refreshTaskIdentifier, using: .main) { task in
             guard let refreshTask = task as? BGAppRefreshTask else {
                 task.setTaskCompleted(success: false)
                 return
@@ -280,9 +280,31 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     private func didUpdatePreference(_ enabled: Bool, key: String, category: Category) {
         UserDefaults.standard.set(enabled, forKey: key)
         scheduleBackgroundRefresh()
+        if anyCategoryEnabled {
+            startForegroundPolling()
+        } else {
+            stopForegroundPolling()
+        }
         if enabled {
             Task { await seedCategoryIfNeeded(category) }
+        } else {
+            clearCategorySnapshot(category)
         }
+    }
+
+    private func clearCategorySnapshot(_ category: Category) {
+        var snapshot = loadSnapshot()
+        switch category {
+        case .marks:
+            snapshot.seenMarkIds = nil
+        case .komens:
+            snapshot.seenKomensIds = nil
+        case .noticeboard:
+            snapshot.seenNoticeboardIds = nil
+        case .timetable:
+            snapshot.timetableDays = nil
+        }
+        saveSnapshot(snapshot)
     }
 
     func seedBaselineIfNeeded() async {
@@ -300,32 +322,39 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
 
     private func seedCategoryIfNeeded(_ category: Category) async {
         guard CredentialStorage.hasValidSession else { return }
+        let generation = BakiClient.shared.sessionGeneration
         let snapshot = loadSnapshot()
 
         switch category {
         case .marks:
             guard snapshot.seenMarkIds == nil else { return }
-            if let response = try? await BakiClient.shared.fetchMarks(recordSnapshot: false) {
+            if let response = try? await BakiClient.shared.fetchMarks(recordSnapshot: false),
+               !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession {
                 recordMarks(response)
             }
         case .komens:
             guard snapshot.seenKomensIds == nil else { return }
-            if let messages = try? await BakiClient.shared.fetchMessages(type: .received, recordSnapshot: false) {
+            if let messages = try? await BakiClient.shared.fetchMessages(type: .received, recordSnapshot: false),
+               !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession {
                 recordMessages(messages, type: .received)
             }
         case .noticeboard:
             guard snapshot.seenNoticeboardIds == nil else { return }
-            if let messages = try? await BakiClient.shared.fetchMessages(type: .noticeboard, recordSnapshot: false) {
+            if let messages = try? await BakiClient.shared.fetchMessages(type: .noticeboard, recordSnapshot: false),
+               !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession {
                 recordMessages(messages, type: .noticeboard)
             }
         case .timetable:
             guard snapshot.timetableDays == nil else { return }
             let isWeekend = Calendar.current.isDateInWeekend(Date())
-            if let week1 = try? await BakiClient.shared.fetchTimetable(date: Date(), updatesCache: !isWeekend, recordSnapshot: false) {
+            if let week1 = try? await BakiClient.shared.fetchTimetable(date: Date(), updatesCache: !isWeekend, recordSnapshot: false),
+               !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession {
                 recordTimetable(week1)
             }
+            guard !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession else { return }
             if let nextWeekDate = Calendar.current.date(byAdding: .day, value: 7, to: Date()),
-               let week2 = try? await BakiClient.shared.fetchTimetable(date: nextWeekDate, updatesCache: isWeekend, recordSnapshot: false) {
+               let week2 = try? await BakiClient.shared.fetchTimetable(date: nextWeekDate, updatesCache: isWeekend, recordSnapshot: false),
+               !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession {
                 recordTimetable(week2)
             }
         }
@@ -362,10 +391,14 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         guard !isChecking else { return false }
         guard CredentialStorage.hasValidSession else { return false }
 
+        let generation = BakiClient.shared.sessionGeneration
         isChecking = true
         defer { isChecking = false }
 
         await refreshAuthorizationStatus()
+        guard !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession else {
+            return false
+        }
         let canDeliverAlerts = notify && isAuthorized
 
         let checkMarks = marksEnabled
@@ -470,6 +503,10 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
             group.cancelAll()
         }
 
+        guard !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession else {
+            return false
+        }
+
         var snapshot = loadSnapshot()
         var anyFetchSucceeded = false
         var pending: [PendingNotification] = []
@@ -505,12 +542,18 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         }
 
         if let unreadKomensCount {
+            guard !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession else {
+                return false
+            }
             await updateBadgeCountAsync(unreadKomensCount)
         }
 
         // Await every notification handoff to UNUserNotificationCenter before returning so iOS
         // doesn't suspend the background process before the XPC delivery completes.
         for item in pending {
+            guard !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession else {
+                return false
+            }
             await postNotification(item)
         }
 
@@ -785,20 +828,33 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
 
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification
-    ) async -> UNNotificationPresentationOptions {
-        [.banner, .sound, .list]
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound, .list])
     }
 
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse
-    ) async {
-        let rawRoute = response.notification.request.content.userInfo["route"] as? String
-        guard let rawRoute, let route = NotificationRoute(rawValue: rawRoute) else { return }
-        await MainActor.run {
-            NotificationService.shared.pendingRoute = route
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+            let content = response.notification.request.content
+            let rawRoute = (content.userInfo["route"] as? String) ?? content.threadIdentifier
+            if let route = NotificationRoute(rawValue: rawRoute) {
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        NotificationService.shared.pendingRoute = route
+                    }
+                } else {
+                    Task { @MainActor in
+                        NotificationService.shared.pendingRoute = route
+                    }
+                }
+            }
         }
+        completionHandler()
     }
 
     // MARK: - Snapshot Persistence & Formatting Helpers
@@ -996,8 +1052,13 @@ private struct TimetableAtomSnapshot: Codable, Hashable, Comparable {
     }
 
     static func < (lhs: TimetableAtomSnapshot, rhs: TimetableAtomSnapshot) -> Bool {
-        (lhs.hourId, lhs.subjectId, lhs.teacherId, lhs.roomId, lhs.changeType, lhs.changeDescription)
-        < (rhs.hourId, rhs.subjectId, rhs.teacherId, rhs.roomId, rhs.changeType, rhs.changeDescription)
+        if lhs.hourId != rhs.hourId { return lhs.hourId < rhs.hourId }
+        if lhs.subjectId != rhs.subjectId { return lhs.subjectId < rhs.subjectId }
+        if lhs.teacherId != rhs.teacherId { return lhs.teacherId < rhs.teacherId }
+        if lhs.roomId != rhs.roomId { return lhs.roomId < rhs.roomId }
+        if lhs.changeType != rhs.changeType { return lhs.changeType < rhs.changeType }
+        if lhs.changeDescription != rhs.changeDescription { return lhs.changeDescription < rhs.changeDescription }
+        return lhs.changeTypeName < rhs.changeTypeName
     }
 }
 #endif

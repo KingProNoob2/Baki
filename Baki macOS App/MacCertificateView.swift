@@ -9,6 +9,7 @@ struct MacCertificateView: View {
     @State private var isLoading = false
     @State private var loaded = false
     @State private var loadFailed = false
+    @State private var reloadToken = 0
     @State private var selection: String?
 
     private var subtitle: String {
@@ -17,14 +18,14 @@ struct MacCertificateView: View {
 
     var body: some View {
         Group {
-            if !loaded && isLoading {
+            if !loaded || (terms.isEmpty && isLoading) {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if terms.isEmpty && loadFailed {
                 ContentUnavailableView {
                     Label("Vysvědčení se nepodařilo načíst", systemImage: "exclamationmark.triangle")
                 } actions: {
-                    Button("Zkusit znovu") { Task { await load() } }
+                    Button("Zkusit znovu") { reloadToken &+= 1 }
                 }
             } else if terms.isEmpty {
                 ContentUnavailableView(
@@ -44,30 +45,39 @@ struct MacCertificateView: View {
             MacScreenHeader(title: "Vysvědčení", subtitle: terms.isEmpty ? nil : subtitle)
         }
         .onChange(of: selection) {
-            guard let selected = terms.first(where: { $0.id == selection }) else { return }
+            guard let selected = terms.first(where: { $0.id == selection }) else {
+                detail.reset()
+                return
+            }
             detail.show(id: selected.id, content: AnyView(MacCertificateDetailView(term: selected)))
         }
-        .focusedSceneValue(\.refreshAction, RefreshAction { Task { await load() } })
-        .task { await load() }
+        .focusedSceneValue(\.refreshAction, RefreshAction { reloadToken &+= 1 })
+        .task(id: reloadToken) { await load() }
     }
 
     private func load() async {
         isLoading = true
-        defer {
-            isLoading = false
-            loaded = true
-        }
+        defer { isLoading = false }
 
         do {
             let fetched = try await BakiClient.shared.fetchFinalMarks()
+            guard !Task.isCancelled else { return }
             terms = CertificateTerm.sortedNewestFirst(fetched)
             loadFailed = false
-            if selection == nil, let first = terms.first {
-                selection = first.id
-                detail.show(id: first.id, content: AnyView(MacCertificateDetailView(term: first)))
+            loaded = true
+            if let selection, let existing = terms.first(where: { $0.id == selection }) {
+                detail.show(id: existing.id, content: AnyView(MacCertificateDetailView(term: existing)))
+            } else {
+                selection = terms.first?.id
             }
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             if terms.isEmpty { loadFailed = true }
+            loaded = true
         }
     }
 }
@@ -142,7 +152,7 @@ struct MacCertificateDetailView: View {
                 if let achievement = term.achievementText?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !achievement.isEmpty {
                     LabeledContent("Celkové hodnocení") {
-                        Text(achievement.capitalized)
+                        Text(achievement.capitalizedFirst)
                             .font(.body.weight(.medium))
                             .foregroundStyle(achievement.localizedCaseInsensitiveContains("vyznamen") ? Color.orange : Color.primary)
                     }

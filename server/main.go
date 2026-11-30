@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -65,6 +66,13 @@ func main() {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		log.Fatalf("data dir: %v", err)
 	}
+	if f, err := os.CreateTemp(cfg.DataDir, ".write-check-*"); err != nil {
+		log.Fatalf("data dir not writable: %v", err)
+	} else {
+		name := f.Name()
+		_ = f.Close()
+		_ = os.Remove(name)
+	}
 	apns, err := NewAPNs(cfg.APNs)
 	if err != nil {
 		log.Fatalf("apns: %v", err)
@@ -76,16 +84,24 @@ func main() {
 	mgr := NewManager(ctx, cfg, apns)
 	mgr.Start()
 
-	srv := &http.Server{Addr: cfg.Listen, Handler: newAPI(cfg, mgr), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           newAPI(cfg, mgr),
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdown)
 	}()
 	log.Printf("listening on %s, polling every %ds", cfg.Listen, cfg.PollSeconds)
-	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
+	<-shutdownDone
 	mgr.Wait()
 }

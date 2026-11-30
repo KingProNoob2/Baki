@@ -18,7 +18,7 @@ struct CertificateScreen: View {
 
     var body: some View {
         Group {
-            if !loaded && isLoading {
+            if !loaded || (terms.isEmpty && isLoading) {
                 ProgressView()
             } else if terms.isEmpty && loadFailed {
                 ContentUnavailableView {
@@ -159,16 +159,21 @@ struct CertificateScreen: View {
                 if let achievement = term.achievementText?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !achievement.isEmpty {
                     let isHonors = achievement.localizedCaseInsensitiveContains("vyznamen")
+                    let isFail = achievement.localizedCaseInsensitiveContains("neprosp")
+                    let isNeutral = achievement.localizedCaseInsensitiveContains("neklasif")
+                        || achievement.localizedCaseInsensitiveContains("nehodno")
+                    let badgeColor: Color = isHonors ? .orange : (isFail ? .red : (isNeutral ? .secondary : .green))
+                    let badgeIcon = isHonors ? "star.fill" : (isFail ? "xmark.seal.fill" : (isNeutral ? "questionmark.circle.fill" : "checkmark.seal.fill"))
                     HStack(spacing: 6) {
-                        Image(systemName: isHonors ? "star.fill" : "checkmark.seal.fill")
-                        Text(achievement.capitalized)
+                        Image(systemName: badgeIcon)
+                        Text(achievement.capitalizedFirst)
                             .font(.subheadline.weight(.semibold))
                     }
-                    .foregroundStyle(isHonors ? Color.orange : Color.green)
+                    .foregroundStyle(badgeColor)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 6)
                     .background(
-                        (isHonors ? Color.orange : Color.green).opacity(0.14),
+                        badgeColor.opacity(0.14),
                         in: Capsule()
                     )
                 }
@@ -272,20 +277,25 @@ struct CertificateScreen: View {
 
     private func load() async {
         isLoading = true
-        defer {
-            isLoading = false
-            loaded = true
-        }
+        defer { isLoading = false }
 
         do {
             let fetched = try await BakiClient.shared.fetchFinalMarks()
+            guard !Task.isCancelled else { return }
             terms = CertificateTerm.sortedNewestFirst(fetched)
             loadFailed = false
+            loaded = true
             if selectedTermId == nil {
                 selectedTermId = terms.first?.id
             }
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             if terms.isEmpty { loadFailed = true }
+            loaded = true
         }
     }
 }

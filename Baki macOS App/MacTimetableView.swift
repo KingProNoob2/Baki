@@ -16,6 +16,8 @@ struct MacTimetableView: View {
     @State private var selectedWeekday = TimetableLogic.todayWeekday
     @State private var weeks: [Int: TimetableResponse] = TimetableLogic.initialWeeks()
     @State private var loadedWeeks: Set<Int> = []
+    @State private var failedWeeks: Set<Int> = []
+    @State private var reloadToken = 0
     @State private var selection: String?
 
     private var days: [Day] { weeks[weekOffset]?.days ?? [] }
@@ -78,13 +80,18 @@ struct MacTimetableView: View {
         }
         .onChange(of: mode) { SavedMode.save("timetable", mode) }
         .onChange(of: selection) { showSelectedLesson() }
-        .focusedSceneValue(\.refreshAction, RefreshAction { Task { await load(offset: weekOffset) } })
+        .onChange(of: weekOffset) {
+            selection = nil
+            detail.reset()
+            ensureValidWeekday()
+        }
+        .focusedSceneValue(\.refreshAction, RefreshAction { reloadToken &+= 1 })
         .focusedSceneValue(\.timetableCommands, TimetableCommands(
             previousWeek: weekOffset > TimetableLogic.weekRange.lowerBound ? { changeWeek(by: -1) } : nil,
             nextWeek: weekOffset < TimetableLogic.weekRange.upperBound ? { changeWeek(by: 1) } : nil,
             today: isShowingToday ? nil : { goToToday() }
         ))
-        .task(id: weekOffset) {
+        .task(id: "\(weekOffset)|\(reloadToken)") {
             await load(offset: weekOffset)
             for neighbour in [weekOffset + 1, weekOffset - 1]
             where TimetableLogic.weekRange.contains(neighbour) && weeks[neighbour] == nil {
@@ -100,6 +107,16 @@ struct MacTimetableView: View {
         if timetable == nil && !loadedWeeks.contains(weekOffset) {
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if days.isEmpty && failedWeeks.contains(weekOffset) {
+            ContentUnavailableView {
+                Label("Rozvrh se nepodařilo načíst", systemImage: "exclamationmark.triangle")
+            } actions: {
+                Button("Zkusit znovu") {
+                    failedWeeks.remove(weekOffset)
+                    loadedWeeks.remove(weekOffset)
+                    reloadToken &+= 1
+                }
+            }
         } else if days.isEmpty {
             ContentUnavailableView("Žádný rozvrh", systemImage: "calendar")
         } else {
@@ -151,7 +168,7 @@ struct MacTimetableView: View {
         } header: {
             dayHeader(day)
         } footer: {
-            if TimetableLogic.isToday(day), !lessons.isEmpty, statuses.values.allSatisfy({ $0 == .past }) {
+            if TimetableLogic.isToday(day), !lessons.isEmpty, !statuses.isEmpty, statuses.values.allSatisfy({ $0 == .past }) {
                 Text("Vyučování pro dnešek skončilo.")
             }
         }
@@ -206,10 +223,16 @@ struct MacTimetableView: View {
         guard let selection,
               let timetable = weeks[weekOffset],
               let day = days.first(where: { selection.hasPrefix($0.date + "|") }),
-              let index = Int(selection.dropFirst(day.date.count + 1)) else { return }
+              let index = Int(selection.dropFirst(day.date.count + 1)) else {
+            detail.reset()
+            return
+        }
 
         let lessons = TimetableLogic.lessons(in: day)
-        guard lessons.indices.contains(index) else { return }
+        guard lessons.indices.contains(index) else {
+            detail.reset()
+            return
+        }
         let atom = lessons[index]
 
         detail.show(
@@ -247,16 +270,29 @@ struct MacTimetableView: View {
     private func load(offset: Int) async {
         let updatesCache = offset == TimetableLogic.todayWeekOffset
         let date = offset == 0 ? nil : TimetableLogic.weekInterval(for: offset)?.start
-        let response = try? await BakiClient.shared.fetchTimetable(date: date, updatesCache: updatesCache)
-
-        guard !Task.isCancelled else { return }
-        if let response {
+        do {
+            let response = try await BakiClient.shared.fetchTimetable(date: date, updatesCache: updatesCache)
+            guard !Task.isCancelled else { return }
             weeks[offset] = response
+            failedWeeks.remove(offset)
+            loadedWeeks.insert(offset)
             if offset == weekOffset {
                 ensureValidWeekday()
+                if selection != nil {
+                    showSelectedLesson()
+                }
             }
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
+        } catch {
+            guard !Task.isCancelled else { return }
+            if weeks[offset] == nil {
+                failedWeeks.insert(offset)
+            }
+            loadedWeeks.insert(offset)
         }
-        loadedWeeks.insert(offset)
     }
 }
 

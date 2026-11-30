@@ -9,7 +9,9 @@ struct MacMessagesView: View {
     @Environment(MacDetailModel.self) private var detail
     @State private var messages: [KomensMessage] = []
     @State private var isLoading = false
+    @State private var loaded = false
     @State private var loadFailed = false
+    @State private var reloadToken = 0
     @State private var showingCompose = false
     @State private var searchText = ""
     @State private var selection: KomensMessage.ID?
@@ -40,14 +42,14 @@ struct MacMessagesView: View {
 
     var body: some View {
         Group {
-            if messages.isEmpty && isLoading {
+            if !loaded || (messages.isEmpty && isLoading) {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if messages.isEmpty && loadFailed {
                 ContentUnavailableView {
                     Label("Zprávy se nepodařilo načíst", systemImage: "exclamationmark.triangle")
                 } actions: {
-                    Button("Zkusit znovu") { Task { await load() } }
+                    Button("Zkusit znovu") { reloadToken &+= 1 }
                 }
             } else if messages.isEmpty {
                 ContentUnavailableView("Žádné zprávy", systemImage: "tray")
@@ -76,14 +78,20 @@ struct MacMessagesView: View {
         }
         .sheet(isPresented: $showingCompose) {
             ComposeMessageView()
+                .frame(minWidth: 500, minHeight: 520)
         }
         .onChange(of: selection) {
-            guard let message = messages.first(where: { $0.id == selection }) else { return }
+            guard let message = messages.first(where: { $0.id == selection }) else {
+                detail.reset()
+                return
+            }
             detail.show(id: message.id, content: AnyView(MessageDetailView(message: message)))
-            Task { await markAsRead(message) }
+            if type == .received {
+                Task { await markAsRead(message) }
+            }
         }
-        .focusedSceneValue(\.refreshAction, RefreshAction { Task { await load() } })
-        .task { await load() }
+        .focusedSceneValue(\.refreshAction, RefreshAction { reloadToken &+= 1 })
+        .task(id: reloadToken) { await load() }
     }
 
     private func row(_ message: KomensMessage) -> some View {
@@ -129,7 +137,9 @@ struct MacMessagesView: View {
     }
 
     private func markAsRead(_ message: KomensMessage) async {
-        guard message.read == false, let index = messages.firstIndex(where: { $0.id == message.id }) else { return }
+        guard type == .received,
+              message.read == false,
+              let index = messages.firstIndex(where: { $0.id == message.id }) else { return }
         messages[index].read = true
         do {
             try await BakiClient.shared.markMessageAsRead(message)
@@ -143,13 +153,29 @@ struct MacMessagesView: View {
 
     private func load() async {
         isLoading = true
+        defer { isLoading = false }
         do {
-            messages = try await BakiClient.shared.fetchMessages(type: type)
+            let fetched = try await BakiClient.shared.fetchMessages(type: type)
+            guard !Task.isCancelled else { return }
+            messages = fetched
             loadFailed = false
+            loaded = true
+            if let selection {
+                if let existing = messages.first(where: { $0.id == selection }) {
+                    detail.show(id: existing.id, content: AnyView(MessageDetailView(message: existing)))
+                } else {
+                    self.selection = nil
+                }
+            }
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             if messages.isEmpty { loadFailed = true }
+            loaded = true
         }
-        isLoading = false
     }
 }
 #endif

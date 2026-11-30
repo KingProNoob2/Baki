@@ -30,7 +30,7 @@ struct KomensScreen: View {
                 List(entries) { entry in
                     NavigationLink {
                         MessageDetailView(message: entry.message)
-                            .task { await markAsRead(entry) }
+                            .onAppear { markAsRead(entry) }
                     } label: {
                         messageRow(entry)
                     }
@@ -90,28 +90,34 @@ struct KomensScreen: View {
         }
     }
 
-    private func markAsRead(_ entry: Entry) async {
+    private func markAsRead(_ entry: Entry) {
         let message = entry.message
-        guard message.read == false, let index = entries.firstIndex(where: { $0.id == entry.id }) else { return }
+        guard !entry.isNotice,
+              message.read == false,
+              let index = entries.firstIndex(where: { $0.id == entry.id }) else { return }
         entries[index].message.read = true
-        do {
-            try await BakiClient.shared.markMessageAsRead(message)
-        } catch {
-            if let index = entries.firstIndex(where: { $0.id == entry.id }) {
-                entries[index].message.read = false
+        Task { @MainActor in
+            do {
+                try await BakiClient.shared.markMessageAsRead(message)
+            } catch is CancellationError {
+                return
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                return
+            } catch {
+                // Keep UI read state unless the server rejected it on an active non-cancelled call,
+                // avoiding spurious unread flicker on navigation transitions.
             }
         }
     }
 
     private func loadMessages() async {
         isLoading = true
-        defer {
-            isLoading = false
-            loaded = true
-        }
+        defer { isLoading = false }
         async let received = try? BakiClient.shared.fetchMessages(type: .received)
         async let notices = try? BakiClient.shared.fetchMessages(type: .noticeboard)
         let (komens, board) = await (received, notices)
+        guard !Task.isCancelled else { return }
+        loaded = true
         if komens != nil || board != nil {
             entries = ((komens ?? []).map { Entry(message: $0, isNotice: false) }
                 + (board ?? []).map { Entry(message: $0, isNotice: true) })
@@ -224,6 +230,9 @@ struct MessageDetailView: View {
             if openingOnWatch {
                 return .systemAction
             }
+            guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+                return .systemAction
+            }
             handleURL(url)
             return .handled
         })
@@ -264,6 +273,9 @@ struct MessageDetailView: View {
     }
 
     private func handleURL(_ url: URL) {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return
+        }
         tappedURL = url
         PhoneLinkManager.shared.openOnPhone(url)
         showOpenAlert = true
@@ -334,11 +346,12 @@ private enum HTMLCleaner {
         return text
     }
 
-    static func convertAnchors(_ html: String, preserveLinks: Bool) -> String {
+    static func convertAnchors(_ html: String, preserveLinks: Bool) -> (text: String, preservedLinks: [(token: String, markdown: String)]) {
         guard let regex = anchorRegex, html.range(of: "<a", options: .caseInsensitive) != nil else {
-            return html
+            return (html, [])
         }
         var result = html
+        var preservedLinks: [(token: String, markdown: String)] = []
         let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
         for match in matches.reversed() {
             guard let fullRange = Range(match.range, in: result),
@@ -356,18 +369,21 @@ private enum HTMLCleaner {
                 let safeLabel = (label.isEmpty ? rawHref : label)
                     .replacingOccurrences(of: "[", with: "\\[")
                     .replacingOccurrences(of: "]", with: "\\]")
-                result.replaceSubrange(fullRange, with: "[\(safeLabel)](<\(rawHref)>)")
+                let token = "\u{E000}BAKILINK_\(preservedLinks.count)\u{E001}"
+                preservedLinks.append((token, "[\(safeLabel)](<\(rawHref)>)"))
+                result.replaceSubrange(fullRange, with: token)
             } else {
                 result.replaceSubrange(fullRange, with: label.isEmpty ? rawHref : label)
             }
         }
-        return result
+        return (result, preservedLinks)
     }
 }
 
 func cleanHTML(_ html: String, preserveLinks: Bool = false) -> String {
     guard !html.isEmpty else { return "" }
-    var text = HTMLCleaner.convertAnchors(html, preserveLinks: preserveLinks)
+    let converted = HTMLCleaner.convertAnchors(html, preserveLinks: preserveLinks)
+    var text = converted.text
 
     for (regex, template) in HTMLCleaner.replacements {
         text = HTMLCleaner.replace(regex, in: text, with: template)
@@ -375,6 +391,10 @@ func cleanHTML(_ html: String, preserveLinks: Bool = false) -> String {
 
     text = HTMLCleaner.decodeEntities(text)
     text = HTMLCleaner.replace(HTMLCleaner.excessNewlines, in: text, with: "\n\n")
+
+    for (token, markdown) in converted.preservedLinks {
+        text = text.replacingOccurrences(of: token, with: markdown)
+    }
 
     return text.trimmingCharacters(in: .whitespacesAndNewlines)
 }
