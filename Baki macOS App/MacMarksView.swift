@@ -22,7 +22,7 @@ struct MacMarksView: View {
     private var subtitle: String {
         let total = subjects.reduce(0) { $0 + $1.marks.count }
         let new = subjects.reduce(0) { $0 + $1.marks.filter { $0.isNew == true }.count }
-        let count = MarksScreen.markCountText(total)
+        let count = MarksLogic.markCountText(total)
         return new > 0 ? "\(count) · \(new) nových" : count
     }
 
@@ -201,8 +201,8 @@ struct MacMarksView: View {
         isLoading = true
         do {
             let response = try await BakiClient.shared.fetchMarks()
-            subjects = response.subjects.map { MarksScreen.sortedNewestFirst($0) }
-            recent = MarksScreen.makeRecentMarks(from: subjects)
+            subjects = response.subjects.map { MarksLogic.sortedNewestFirst($0) }
+            recent = MarksLogic.makeRecentMarks(from: subjects)
             loadFailed = false
         } catch {
             if subjects.isEmpty { loadFailed = true }

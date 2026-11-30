@@ -248,22 +248,10 @@ struct MacSettingsView: View {
     @AppStorage(AppTab.restoreKey) private var restoreLastTab = false
     @State private var showingSignOutConfirmation = false
 
-    private var schoolHost: String {
-        let url = CredentialStorage.baseURL
-        return URL(string: url)?.host() ?? url
-    }
-
-    private var appVersion: String {
-        let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "–"
-        let build = info?["CFBundleVersion"] as? String ?? "–"
-        return "\(version) (\(build))"
-    }
-
     var body: some View {
         Form {
             Section("Účet") {
-                LabeledContent("Škola", value: schoolHost)
+                LabeledContent("Škola", value: CredentialStorage.schoolHost)
                 Button("Odhlásit se…", role: .destructive) {
                     showingSignOutConfirmation = true
                 }
@@ -278,7 +266,7 @@ struct MacSettingsView: View {
             }
 
             Section("O aplikaci") {
-                LabeledContent("Verze", value: appVersion)
+                LabeledContent("Verze", value: Bundle.main.appVersionString)
             }
         }
         .formStyle(.grouped)

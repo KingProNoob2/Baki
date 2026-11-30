@@ -70,19 +70,9 @@ struct SchoolPicker: View {
                 if isLoading {
                     ProgressView()
                 } else if failed {
-                    VStack(spacing: 8) {
-                        Image(systemName: "wifi.exclamationmark")
-                            .font(.title3)
-                            .foregroundStyle(.secondary)
-                        Text("Seznam škol se nepodařilo načíst")
-                            .font(.footnote)
-                            .multilineTextAlignment(.center)
-                        Button("Zkusit znovu") {
-                            Task { await load() }
-                        }
-                        .tint(.blue)
+                    WatchErrorView(message: "Seznam škol se nepodařilo načíst") {
+                        Task { await load() }
                     }
-                    .padding()
                 } else {
                     List(filtered) { municipality in
                         NavigationLink(value: municipality) {
@@ -150,19 +140,9 @@ private struct SchoolList: View {
             if isLoading {
                 ProgressView()
             } else if failed {
-                VStack(spacing: 8) {
-                    Image(systemName: "wifi.exclamationmark")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                    Text("Školy se nepodařilo načíst")
-                        .font(.footnote)
-                        .multilineTextAlignment(.center)
-                    Button("Zkusit znovu") {
-                        Task { await load() }
-                    }
-                    .tint(.blue)
+                WatchErrorView(message: "Školy se nepodařilo načíst") {
+                    Task { await load() }
                 }
-                .padding()
             } else {
                 List(filtered) { school in
                     Button {

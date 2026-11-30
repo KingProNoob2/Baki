@@ -1,6 +1,7 @@
 import SwiftUI
 import QuickLook
 
+#if os(iOS)
 struct KomensScreen: View {
     var body: some View {
         MessagesScreen(type: .received)
@@ -31,14 +32,10 @@ struct MessagesScreen: View {
     @State private var selectedMessageID: String?
 
     private var usesDuoSplit: Bool {
-        #if os(iOS)
         allowsDuoSplit && DuoEnvironment.isInnerDisplay(
             horizontalSizeClass: horizontalSizeClass,
             verticalSizeClass: verticalSizeClass
         )
-        #else
-        false
-        #endif
     }
 
     private var selectedMessage: KomensMessage? {
@@ -81,7 +78,6 @@ struct MessagesScreen: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             } else {
-                #if os(iOS)
                 DuoAdaptiveSplit(primaryRatio: 0.42) {
                     messagesList
                         .overlay {
@@ -105,22 +101,10 @@ struct MessagesScreen: View {
                 } secondary: {
                     detailPane
                 }
-                #else
-                messagesList
-                    .overlay {
-                        if filteredMessages.isEmpty {
-                            ContentUnavailableView.search(text: searchText)
-                        }
-                    }
-                    .duoFloatingOverlay(isVisible: type == .received) {
-                        composeButton
-                    }
-                #endif
             }
         }
         .navigationTitle(screenTitle)
         .duoPrefersTabBarCompression()
-        #if os(iOS)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -143,16 +127,8 @@ struct MessagesScreen: View {
                 .allowsHitTesting(searchBarVisible)
             }
         }
-        #else
-        .searchable(text: $searchText, prompt: "Hledat")
-        #endif
         .sheet(isPresented: $showingCompose) {
             ComposeMessageView()
-        }
-        .onAppear {
-            #if os(iOS)
-            PhoneLinkManager.shared.stopHandoff()
-            #endif
         }
         .task {
             await loadMessages()
@@ -216,7 +192,6 @@ struct MessagesScreen: View {
         .accessibilityLabel("Nová zpráva")
     }
 
-    #if os(iOS)
     private var liquidGlassSearchBar: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
@@ -265,7 +240,6 @@ struct MessagesScreen: View {
             }
         }
     }
-    #endif
 
     @ViewBuilder
     private func messageRow(_ message: KomensMessage) -> some View {
@@ -354,6 +328,7 @@ struct MessagesSkeleton: View {
         .skeletonPulse()
     }
 }
+#endif
 
 struct MessageDetailView: View {
     let message: KomensMessage
@@ -1029,12 +1004,6 @@ private struct RecipientPickerView: View {
         case .none:
             break
         }
-    }
-}
-
-private extension String {
-    var capitalizedFirst: String {
-        prefix(1).uppercased() + dropFirst()
     }
 }
 

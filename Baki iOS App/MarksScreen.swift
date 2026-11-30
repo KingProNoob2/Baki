@@ -12,6 +12,60 @@ struct SubjectMark: Identifiable, Equatable {
     }
 }
 
+enum MarksLogic {
+    static func isNewer(_ a: (mark: Mark, date: Date), _ b: (mark: Mark, date: Date)) -> Bool {
+        if a.date != b.date { return a.date > b.date }
+        let new1 = a.mark.isNew == true
+        let new2 = b.mark.isNew == true
+        if new1 != new2 { return new1 }
+        return a.mark.id > b.mark.id
+    }
+
+    static func sortedNewestFirst(_ item: SubjectMarks) -> SubjectMarks {
+        let sorted = item.marks
+            .map { (mark: $0, date: $0.parsedDate ?? .distantPast) }
+            .sorted { isNewer($0, $1) }
+            .map(\.mark)
+
+        return SubjectMarks(
+            marks: sorted,
+            subject: item.subject,
+            averageText: item.averageText,
+            subjectNote: item.subjectNote,
+            pointsOnly: item.pointsOnly,
+            markPredictionEnabled: item.markPredictionEnabled
+        )
+    }
+
+    static func makeRecentMarks(from subjects: [SubjectMarks]) -> [SubjectMark] {
+        subjects
+            .flatMap { subject in
+                subject.marks.map { mark in
+                    (
+                        item: SubjectMark(
+                            mark: mark,
+                            subject: subject.subject,
+                            averageText: subject.averageText,
+                            subjectNote: subject.subjectNote
+                        ),
+                        date: mark.parsedDate ?? Date.distantPast
+                    )
+                }
+            }
+            .sorted { isNewer(($0.item.mark, $0.date), ($1.item.mark, $1.date)) }
+            .map(\.item)
+    }
+
+    static func markCountText(_ count: Int) -> String {
+        switch count {
+        case 1: return "1 známka"
+        case 2...4: return "\(count) známky"
+        default: return "\(count) známek"
+        }
+    }
+}
+
+#if os(iOS)
 struct MarksScreen: View {
     private enum Mode: String, CaseIterable, Identifiable {
         case subjects = "Předměty"
@@ -40,18 +94,18 @@ struct MarksScreen: View {
     @State private var selectedMark: SubjectMark?
 
     private var usesDuoSplit: Bool {
-        #if os(iOS)
         allowsDuoSplit && DuoEnvironment.isInnerDisplay(
             horizontalSizeClass: horizontalSizeClass,
             verticalSizeClass: verticalSizeClass
         )
-        #else
-        false
-        #endif
     }
 
     private var resolvedSelectedMark: SubjectMark? {
-        selectedMark ?? recentMarks.first
+        if let selectedMark,
+           let current = recentMarks.first(where: { $0 == selectedMark }) {
+            return current
+        }
+        return mode == .recent ? recentMarks.first : nil
     }
 
     var body: some View {
@@ -67,7 +121,6 @@ struct MarksScreen: View {
             } else if subjects.isEmpty {
                 ContentUnavailableView("Žádné známky", systemImage: "list.number")
             } else {
-                #if os(iOS)
                 DuoAdaptiveSplit(primaryRatio: 0.45) {
                     marksList
                 } primary: {
@@ -75,9 +128,6 @@ struct MarksScreen: View {
                 } secondary: {
                     detailPane
                 }
-                #else
-                marksList
-                #endif
             }
         }
         .navigationTitle("Známky")
@@ -175,6 +225,7 @@ struct MarksScreen: View {
                 selectedMark = entry
             } label: {
                 label()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -223,7 +274,7 @@ struct MarksScreen: View {
                     }
                 }
 
-                Text(item.marks.isEmpty ? "Bez známek" : Self.markCountText(item.marks.count))
+                Text(item.marks.isEmpty ? "Bez známek" : MarksLogic.markCountText(item.marks.count))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -314,64 +365,12 @@ struct MarksScreen: View {
         .padding(.vertical, 2)
     }
 
-    static func isNewer(_ a: (mark: Mark, date: Date), _ b: (mark: Mark, date: Date)) -> Bool {
-        if a.date != b.date { return a.date > b.date }
-        let new1 = a.mark.isNew == true
-        let new2 = b.mark.isNew == true
-        if new1 != new2 { return new1 }
-        return a.mark.id > b.mark.id
-    }
-
-    static func sortedNewestFirst(_ item: SubjectMarks) -> SubjectMarks {
-        let sorted = item.marks
-            .map { (mark: $0, date: $0.parsedDate ?? .distantPast) }
-            .sorted { Self.isNewer($0, $1) }
-            .map(\.mark)
-
-        return SubjectMarks(
-            marks: sorted,
-            subject: item.subject,
-            averageText: item.averageText,
-            subjectNote: item.subjectNote,
-            temporaryMarkNote: item.temporaryMarkNote,
-            pointsOnly: item.pointsOnly,
-            markPredictionEnabled: item.markPredictionEnabled
-        )
-    }
-
-    static func makeRecentMarks(from subjects: [SubjectMarks]) -> [SubjectMark] {
-        subjects
-            .flatMap { subject in
-                subject.marks.map { mark in
-                    (
-                        item: SubjectMark(
-                            mark: mark,
-                            subject: subject.subject,
-                            averageText: subject.averageText,
-                            subjectNote: subject.subjectNote
-                        ),
-                        date: mark.parsedDate ?? Date.distantPast
-                    )
-                }
-            }
-            .sorted { Self.isNewer(($0.item.mark, $0.date), ($1.item.mark, $1.date)) }
-            .map(\.item)
-    }
-
-    static func markCountText(_ count: Int) -> String {
-        switch count {
-        case 1: return "1 známka"
-        case 2...4: return "\(count) známky"
-        default: return "\(count) známek"
-        }
-    }
-
     private func loadMarks() async {
         isLoading = true
         do {
             let response = try await BakiClient.shared.fetchMarks()
-            subjects = response.subjects.map { Self.sortedNewestFirst($0) }
-            recentMarks = Self.makeRecentMarks(from: subjects)
+            subjects = response.subjects.map { MarksLogic.sortedNewestFirst($0) }
+            recentMarks = MarksLogic.makeRecentMarks(from: subjects)
             loadFailed = false
         } catch {
             if subjects.isEmpty { loadFailed = true }
@@ -409,6 +408,7 @@ struct MarksSkeleton: View {
         .skeletonPulse()
     }
 }
+#endif
 
 enum MarkColor {
     static func forGrade(_ grade: Double) -> Color {
@@ -440,18 +440,22 @@ enum MarkColor {
         [Color.yellow, .mint].contains(color) ? .black : .white
     }
 
-    static func forAverage(_ text: String) -> Color {
+    static func parseAverage(_ text: String) -> Double? {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: ",", with: ".")
         if let direct = Double(cleaned) {
-            return forGrade(direct)
+            return direct
         }
         let pattern = #"[0-9]+(\.[0-9]+)?"#
-        if let match = cleaned.range(of: pattern, options: .regularExpression),
-           let extracted = Double(cleaned[match]) {
-            return forGrade(extracted)
+        if let match = cleaned.range(of: pattern, options: .regularExpression) {
+            return Double(cleaned[match])
         }
-        return .secondary
+        return nil
+    }
+
+    static func forAverage(_ text: String) -> Color {
+        guard let avg = parseAverage(text) else { return .secondary }
+        return forGrade(avg)
     }
 }
 
@@ -488,6 +492,7 @@ struct NewMarkDot: View {
     }
 }
 
+#if os(iOS)
 struct MarkDetailView: View {
     let mark: Mark
     let subject: Subject
@@ -607,3 +612,4 @@ struct MarkDetailView: View {
         .duoDetailNavigationTitle(subjectName, isEmbeddedInSplit: isEmbeddedInSplit)
     }
 }
+#endif

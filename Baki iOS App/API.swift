@@ -54,6 +54,11 @@ struct CredentialStorage {
         !baseURL.isEmpty && (!bearer.isEmpty || !refreshToken.isEmpty)
     }
 
+    static var schoolHost: String {
+        let url = baseURL
+        return URL(string: url)?.host() ?? url
+    }
+
     static var cachedTimetable: TimetableResponse? {
         guard let data = defaults?.data(forKey: "cachedTimetable") else { return nil }
         return try? JSONDecoder().decode(TimetableResponse.self, from: data)
@@ -189,6 +194,10 @@ final class BakiClient {
         CredentialStorage.username = username
         CredentialStorage.bearer = accessToken
         CredentialStorage.refreshToken = refreshToken
+        storeTokenExpiry(from: json)
+    }
+
+    private func storeTokenExpiry(from json: [String: Any]) {
         if let expiresIn = json["expires_in"] as? TimeInterval, expiresIn > 0 {
             CredentialStorage.tokenExpiresAt = Date(timeIntervalSinceNow: expiresIn)
         } else if let expiresInInt = json["expires_in"] as? Int, expiresInInt > 0 {
@@ -267,11 +276,7 @@ final class BakiClient {
             if let newRefresh = json["refresh_token"] as? String, !newRefresh.isEmpty {
                 CredentialStorage.refreshToken = newRefresh
             }
-            if let expiresIn = json["expires_in"] as? TimeInterval, expiresIn > 0 {
-                CredentialStorage.tokenExpiresAt = Date(timeIntervalSinceNow: expiresIn)
-            } else if let expiresInInt = json["expires_in"] as? Int, expiresInInt > 0 {
-                CredentialStorage.tokenExpiresAt = Date(timeIntervalSinceNow: TimeInterval(expiresInInt))
-            }
+            storeTokenExpiry(from: json)
             return true
         } catch {
             return false
@@ -337,9 +342,7 @@ final class BakiClient {
                         subjectID: existing.subjectID,
                         subjectName: existing.subjectName,
                         subjectAbbrev: existing.subjectAbbrev,
-                        teacherID: existing.teacherID,
-                        teacherName: "\(existingTeacher), \(newTeacher)",
-                        teacherAbbrev: existing.teacherAbbrev
+                        teacherName: "\(existingTeacher), \(newTeacher)"
                     )
                 }
             } else {
@@ -620,8 +623,6 @@ extension View {
 final class PhoneLinkManager: NSObject, WCSessionDelegate {
     static let shared = PhoneLinkManager()
 
-    private var currentActivity: NSUserActivity?
-
     override init() {
         super.init()
         if WCSession.isSupported() {
@@ -629,43 +630,6 @@ final class PhoneLinkManager: NSObject, WCSessionDelegate {
             session.delegate = self
             session.activate()
         }
-    }
-
-    func openOnPhone(_ url: URL) {
-        stopHandoff()
-
-        let activity = NSUserActivity(activityType: NSUserActivityTypeBrowsingWeb)
-        activity.webpageURL = url
-        activity.title = url.host ?? url.absoluteString
-        activity.isEligibleForHandoff = true
-        activity.isEligibleForSearch = false
-        activity.isEligibleForPublicIndexing = false
-        activity.becomeCurrent()
-        self.currentActivity = activity
-
-        if WCSession.isSupported() {
-            let session = WCSession.default
-            if session.activationState != .activated {
-                session.activate()
-            }
-            let payload: [String: Any] = [
-                "action": "openURL",
-                "url": url.absoluteString
-            ]
-            if session.isReachable {
-                session.sendMessage(payload, replyHandler: nil) { [weak session] _ in
-                    session?.transferUserInfo(payload)
-                }
-            } else if session.activationState == .activated {
-                session.transferUserInfo(payload)
-            }
-        }
-    }
-
-    func stopHandoff() {
-        currentActivity?.resignCurrent()
-        currentActivity?.invalidate()
-        currentActivity = nil
     }
 
     nonisolated func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {}
@@ -707,6 +671,35 @@ final class PhoneLinkManager: NSObject, WCSessionDelegate {
     }
 }
 #endif
+
+extension String {
+    var capitalizedFirst: String {
+        prefix(1).uppercased() + dropFirst()
+    }
+
+    func linkified() -> AttributedString {
+        var attributed = AttributedString(self)
+        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
+            return attributed
+        }
+        let range = NSRange(startIndex..., in: self)
+        for match in detector.matches(in: self, range: range) {
+            guard let url = match.url,
+                  let stringRange = Range(match.range, in: self),
+                  let attributedRange = Range(stringRange, in: attributed) else { continue }
+            attributed[attributedRange].link = url
+        }
+        return attributed
+    }
+}
+
+extension Bundle {
+    var appVersionString: String {
+        let version = infoDictionary?["CFBundleShortVersionString"] as? String ?? "–"
+        let build = infoDictionary?["CFBundleVersion"] as? String ?? "–"
+        return "\(version) (\(build))"
+    }
+}
 
 extension ContainerValues {
     @Entry var plainGroupedRow: Bool = false
@@ -796,14 +789,6 @@ enum TitleDisplayModeShim {
     case automatic, inline, large
 }
 
-enum ListSectionSpacingShim {
-    case `default`, compact
-}
-
-enum SearchToolbarBehaviorShim {
-    case minimize
-}
-
 enum AutocapitalizationShim {
     case never, words, sentences, characters
 }
@@ -812,11 +797,6 @@ extension View {
     func navigationBarTitleDisplayMode(_ mode: TitleDisplayModeShim) -> some View {
         toolbarTitleDisplayMode(mode == .inline ? .inline : .automatic)
     }
-    // No macOS equivalent for section spacing or autocapitalization.
-    func listSectionSpacing(_ spacing: ListSectionSpacingShim) -> some View { self }
-    func listSectionSpacing(_ spacing: CGFloat) -> some View { self }
-    // The iOS screens are compiled on the Mac too but never shown there.
-    func searchToolbarBehavior(_ behavior: SearchToolbarBehaviorShim) -> some View { self }
     func textInputAutocapitalization(_ style: AutocapitalizationShim?) -> some View { self }
 
     /// GroupedList is already a grouped Form on macOS.

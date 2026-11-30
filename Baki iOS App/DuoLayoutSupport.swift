@@ -179,6 +179,7 @@ private struct DuoFloatingOverlay27_1<BaseContent: View, FloatingContent: View>:
 #endif
 
 extension View {
+    #if os(iOS)
     /// Positions a floating action button in `.bottomTrailing` on standard iPhones without any change,
     /// while adapting for vertical bars and reserved regions on iPhone Duo.
     @ViewBuilder
@@ -186,17 +187,7 @@ extension View {
         isVisible: Bool = true,
         @ViewBuilder content: @escaping () -> FloatingContent
     ) -> some View {
-        #if os(iOS)
         modifier(DuoFloatingOverlayModifier(isVisible: isVisible, floatingContent: content))
-        #else
-        self.overlay(alignment: .bottomTrailing) {
-            if isVisible {
-                content()
-                    .padding(.trailing, 20)
-                    .padding(.bottom, 12)
-            }
-        }
-        #endif
     }
 
     /// Clips a nested horizontal pager to its safe-area layout bounds on iPhone Duo so adjacent
@@ -204,30 +195,23 @@ extension View {
     /// Leaves all non-Duo iPhones completely untouched.
     @ViewBuilder
     func duoClipHorizontalPager() -> some View {
-        #if os(iOS)
         if #available(iOS 27.1, *) {
             modifier(DuoHorizontalPagerClipModifier27_1())
         } else {
             self
         }
-        #else
-        self
-        #endif
     }
 
     /// Prefers keeping the tab bar visible on iPhone Duo's vertical bar when vertical space is constrained.
     @ViewBuilder
     func duoPrefersTabBarCompression() -> some View {
-        #if os(iOS)
         if #available(iOS 27.1, *) {
             self.toolbarVerticalCompressionBehavior(.prefersTabBar)
         } else {
             self
         }
-        #else
-        self
-        #endif
     }
+    #endif
 
     /// Prefers keeping toolbar actions visible on iPhone Duo's vertical bar for task-focused screens.
     @ViewBuilder
@@ -331,20 +315,6 @@ extension ToolbarContent {
         #if os(iOS)
         if #available(iOS 27.0, *) {
             self.visibilityPriority(.high)
-        } else {
-            self
-        }
-        #else
-        self
-        #endif
-    }
-
-    /// Sets low visibility priority on iOS 27+ so secondary actions move to the overflow menu first on compact vertical bars.
-    @ToolbarContentBuilder
-    func duoLowVisibilityPriority() -> some ToolbarContent {
-        #if os(iOS)
-        if #available(iOS 27.0, *) {
-            self.visibilityPriority(.low)
         } else {
             self
         }

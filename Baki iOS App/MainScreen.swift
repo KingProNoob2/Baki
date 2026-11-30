@@ -87,11 +87,11 @@ enum SavedMode {
     }
 }
 
+#if os(iOS)
 private enum MoreDestination: Hashable {
     case noticeboard
 }
 
-#if os(iOS)
 private enum MoreSection: String, CaseIterable, Identifiable, Hashable {
     case absence
     case certificate
@@ -102,17 +102,14 @@ private enum MoreSection: String, CaseIterable, Identifiable, Hashable {
 
     var id: Self { self }
 }
-#endif
 
 struct MainTabView: View {
     @State private var unreadCount = 0
     @State private var selection: AppTab
     @State private var morePath: [MoreDestination] = []
-    #if os(iOS)
-    @State private var moreSplitSelection: MoreSection? = .absence
+    @State private var moreSplitSelection: MoreSection = .absence
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
-    #endif
     @State private var notificationService = NotificationService.shared
     @AppStorage(AppTab.lastKey) private var lastTab = AppTab.marks.rawValue
 
@@ -123,14 +120,19 @@ struct MainTabView: View {
         _selection = State(initialValue: restore ? saved ?? .marks : .marks)
     }
 
-    #if os(iOS)
     private var isDuoInnerDisplay: Bool {
         DuoEnvironment.isInnerDisplay(
             horizontalSizeClass: horizontalSizeClass,
             verticalSizeClass: verticalSizeClass
         )
     }
-    #endif
+
+    private var usesMoreSplit: Bool {
+        if #available(iOS 27.1, *) {
+            return isDuoInnerDisplay
+        }
+        return false
+    }
 
     var body: some View {
         TabView(selection: $selection) {
@@ -148,15 +150,20 @@ struct MainTabView: View {
             }
             .badge(unreadCount)
             Tab("Více", systemImage: "ellipsis", value: AppTab.more) {
-                #if os(iOS)
-                if isDuoInnerDisplay {
-                    MoreSplitScreen(selection: $moreSplitSelection)
-                } else {
+                DuoAdaptiveSplit(primaryRatio: 0.38) {
                     compactMoreTab
+                } primary: {
+                    NavigationStack {
+                        MoreSplitMenu(selection: $moreSplitSelection)
+                    }
+                } secondary: {
+                    NavigationStack {
+                        MoreSplitDetail(selection: moreSplitSelection)
+                    }
+                    .id(moreSplitSelection)
+                    // Prevent nested splits inside More's detail column.
+                    .environment(\.allowsDuoSplit, false)
                 }
-                #else
-                compactMoreTab
-                #endif
             }
         }
         .duoPrefersTabBarCompression()
@@ -171,9 +178,7 @@ struct MainTabView: View {
         }
         .task { await refreshUnreadCount() }
         .task {
-            #if os(iOS)
             await notificationService.requestInitialPermissionIfNeeded()
-            #endif
         }
         .task {
             for await _ in NotificationCenter.default.notifications(named: .bakiKomensReadChanged) {
@@ -201,16 +206,10 @@ struct MainTabView: View {
             selection = .komens
         case .noticeboard:
             selection = .more
-            #if os(iOS)
             moreSplitSelection = .noticeboard
-            if !isDuoInnerDisplay && morePath.last != .noticeboard {
+            if !usesMoreSplit && morePath.last != .noticeboard {
                 morePath = [.noticeboard]
             }
-            #else
-            if morePath.last != .noticeboard {
-                morePath = [.noticeboard]
-            }
-            #endif
         }
     }
 
@@ -326,59 +325,55 @@ private struct MoreAccountRow: View {
     }
 }
 
-#if os(iOS)
-private struct MoreSplitScreen: View {
-    @Binding var selection: MoreSection?
+private struct MoreSplitMenu: View {
+    @Binding var selection: MoreSection
     @State private var user: UserInfo?
 
     var body: some View {
-        NavigationSplitView {
-            List(selection: $selection) {
-                Section {
-                    MoreAccountRow(user: user)
-                }
-
-                Section {
-                    NavigationLink(value: MoreSection.absence) {
-                        Label("Absence", systemImage: "person.badge.clock")
-                    }
-                    NavigationLink(value: MoreSection.certificate) {
-                        Label("Vysvědčení", systemImage: "graduationcap")
-                    }
-                    NavigationLink(value: MoreSection.noticeboard) {
-                        Label("Nástěnka", systemImage: "pin")
-                    }
-                    NavigationLink(value: MoreSection.predictor) {
-                        Label("Předvídač", systemImage: "wand.and.sparkles")
-                    }
-                    NavigationLink(value: MoreSection.themes) {
-                        Label("Témata", systemImage: "book.pages")
-                    }
-                }
-
-                Section {
-                    NavigationLink(value: MoreSection.settings) {
-                        Label("Nastavení", systemImage: "gearshape")
-                    }
-                }
+        GroupedList {
+            Section {
+                MoreAccountRow(user: user)
             }
-            .navigationTitle("Více")
-        } detail: {
-            NavigationStack {
-                detailContent
+
+            Section {
+                sectionRow(.absence, title: "Absence", systemImage: "person.badge.clock")
+                sectionRow(.certificate, title: "Vysvědčení", systemImage: "graduationcap")
+                sectionRow(.noticeboard, title: "Nástěnka", systemImage: "pin")
+                sectionRow(.predictor, title: "Předvídač", systemImage: "wand.and.sparkles")
+                sectionRow(.themes, title: "Témata", systemImage: "book.pages")
             }
-            // Prevent nested splits inside More's detail column.
-            .environment(\.allowsDuoSplit, false)
+
+            Section {
+                sectionRow(.settings, title: "Nastavení", systemImage: "gearshape")
+            }
         }
+        .groupedList()
+        .navigationTitle("Více")
         .task {
             guard user == nil else { return }
             user = try? await BakiClient.shared.fetchUser()
         }
     }
 
-    @ViewBuilder
-    private var detailContent: some View {
-        switch selection ?? .absence {
+    private func sectionRow(_ section: MoreSection, title: String, systemImage: String) -> some View {
+        let isSelected = selection == section
+        return Button {
+            selection = section
+        } label: {
+            Label(title, systemImage: systemImage)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(isSelected ? Color.accentColor.opacity(0.14) : nil)
+    }
+}
+
+private struct MoreSplitDetail: View {
+    let selection: MoreSection
+
+    var body: some View {
+        switch selection {
         case .absence:
             AbsenceScreen()
         case .certificate:
@@ -394,30 +389,16 @@ private struct MoreSplitScreen: View {
         }
     }
 }
-#endif
-
 struct SettingsScreen: View {
     @State private var showingSignOutConfirmation = false
     @State private var notificationService = NotificationService.shared
     @AppStorage(AppTab.restoreKey) private var restoreLastTab = false
 
-    private var schoolHost: String {
-        let url = CredentialStorage.baseURL
-        return URL(string: url)?.host() ?? url
-    }
-
-    private var appVersion: String {
-        let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "–"
-        let build = info?["CFBundleVersion"] as? String ?? "–"
-        return "\(version) (\(build))"
-    }
-
     var body: some View {
         GroupedList {
             Section("Účet") {
                 LabeledContent {
-                    Text(schoolHost)
+                    Text(CredentialStorage.schoolHost)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 } label: {
@@ -432,10 +413,8 @@ struct SettingsScreen: View {
                 }
             }
 
-            #if os(iOS)
             notificationsSection
             PushServerSection()
-            #endif
 
             Section {
                 Toggle(isOn: $restoreLastTab) {
@@ -449,7 +428,7 @@ struct SettingsScreen: View {
 
             Section("O aplikaci") {
                 LabeledContent {
-                    Text(appVersion)
+                    Text(Bundle.main.appVersionString)
                 } label: {
                     Label("Verze", systemImage: "info.circle")
                 }
@@ -459,12 +438,10 @@ struct SettingsScreen: View {
         .task {
             await notificationService.refreshAuthorizationStatus()
         }
-        #if os(iOS)
         .onChange(of: [notificationService.marksEnabled, notificationService.komensEnabled,
                        notificationService.noticeboardEnabled, notificationService.timetableEnabled]) {
             Task { try? await PushService.shared.syncPreferences() }
         }
-        #endif
         .confirmationDialog(
             "Odhlásit se?",
             isPresented: $showingSignOutConfirmation,
@@ -477,7 +454,6 @@ struct SettingsScreen: View {
         }
     }
 
-    #if os(iOS)
     @ViewBuilder
     private var notificationsSection: some View {
         Section {
@@ -561,5 +537,5 @@ struct SettingsScreen: View {
             }
         }
     }
-    #endif
 }
+#endif

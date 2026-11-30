@@ -83,19 +83,34 @@ func (m *Manager) Start() {
 
 func (m *Manager) Wait() { m.wg.Wait() }
 
+func writeJSONAtomic(path string, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err == nil {
+		_ = os.Rename(tmp, path)
+	}
+}
+
+func upsertDevice(devices []Device, device Device) []Device {
+	out := append([]Device(nil), devices...)
+	for i, d := range out {
+		if d.Token == device.Token {
+			out[i] = device
+			return out
+		}
+	}
+	return append(out, device)
+}
+
 func (m *Manager) saveLocked() {
 	list := make([]*Registration, 0, len(m.regs))
 	for _, r := range m.regs {
 		list = append(list, r)
 	}
-	data, err := json.Marshal(list)
-	if err != nil {
-		return
-	}
-	tmp := m.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err == nil {
-		_ = os.Rename(tmp, m.path)
-	}
+	writeJSONAtomic(m.path, list)
 }
 
 func (m *Manager) startWatcherLocked(r *Registration) {
@@ -136,16 +151,7 @@ func (m *Manager) Register(r Registration, device Device) {
 	if old, ok := m.regs[r.ID]; ok {
 		r.Devices = old.Devices
 	}
-	found := false
-	for i, d := range r.Devices {
-		if d.Token == device.Token {
-			r.Devices[i] = device
-			found = true
-		}
-	}
-	if !found {
-		r.Devices = append(r.Devices, device)
-	}
+	r.Devices = upsertDevice(r.Devices, device)
 	m.regs[r.ID] = &r
 	m.saveLocked()
 	m.startWatcherLocked(&r)
@@ -220,17 +226,7 @@ func (m *Manager) Update(schoolURL, username string, marks, komens, noticeboard,
 	}
 	r := *old
 	r.Marks, r.Komens, r.Noticeboard, r.Timetable = marks, komens, noticeboard, timetable
-	r.Devices = append([]Device(nil), old.Devices...)
-	found := false
-	for i, d := range r.Devices {
-		if d.Token == device.Token {
-			r.Devices[i] = device
-			found = true
-		}
-	}
-	if !found {
-		r.Devices = append(r.Devices, device)
-	}
+	r.Devices = upsertDevice(old.Devices, device)
 	m.regs[id] = &r
 	m.saveLocked()
 	m.startWatcherLocked(&r)

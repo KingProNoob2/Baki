@@ -181,7 +181,6 @@ struct Change: Codable {
     let description: String?
     let time: String?
     let typeName: String?
-    let typeAbbrev: String?
 
     var displayDescription: String {
         description ?? typeName ?? changeType ?? "Změna výuky"
@@ -198,7 +197,6 @@ struct Change: Codable {
         case description = "Description"
         case time = "Time"
         case typeName = "TypeName"
-        case typeAbbrev = "TypeAbbrev"
     }
 }
 
@@ -216,7 +214,6 @@ struct SubjectMarks: Codable, Identifiable {
     let subject: Subject
     let averageText: String?
     let subjectNote: String?
-    let temporaryMarkNote: String?
     let pointsOnly: Bool?
     let markPredictionEnabled: Bool?
 
@@ -225,7 +222,6 @@ struct SubjectMarks: Codable, Identifiable {
         case subject = "Subject"
         case averageText = "AverageText"
         case subjectNote = "SubjectNote"
-        case temporaryMarkNote = "TemporaryMarkNote"
         case pointsOnly = "PointsOnly"
         case markPredictionEnabled = "MarkPredictionEnabled"
     }
@@ -237,15 +233,10 @@ struct Mark: Codable, Identifiable {
     let caption: String?
     let theme: String?
     let markText: String?
-    let type: String?
-    let typeNote: String?
     let weight: Int?
-    let subjectId: String?
     let isNew: Bool?
     let calculatedMarkText: String?
     let classRankText: String?
-    let teacherId: String?
-    let editDate: String?
 
     var displayText: String { markText ?? "" }
 
@@ -259,15 +250,10 @@ struct Mark: Codable, Identifiable {
         case caption = "Caption"
         case theme = "Theme"
         case markText = "MarkText"
-        case type = "Type"
-        case typeNote = "TypeNote"
         case weight = "Weight"
-        case subjectId = "SubjectId"
         case isNew = "IsNew"
         case calculatedMarkText = "CalculatedMarkText"
         case classRankText = "ClassRankText"
-        case teacherId = "TeacherId"
-        case editDate = "EditDate"
     }
 
     init(from decoder: Decoder) throws {
@@ -277,8 +263,6 @@ struct Mark: Codable, Identifiable {
         self.caption = try? container.decodeIfPresent(String.self, forKey: .caption)
         self.theme = try? container.decodeIfPresent(String.self, forKey: .theme)
         self.markText = try? container.decodeIfPresent(String.self, forKey: .markText)
-        self.type = try? container.decodeIfPresent(String.self, forKey: .type)
-        self.typeNote = try? container.decodeIfPresent(String.self, forKey: .typeNote)
         if let intWeight = try? container.decodeIfPresent(Int.self, forKey: .weight) {
             self.weight = intWeight
         } else if let doubleWeight = try? container.decodeIfPresent(Double.self, forKey: .weight) {
@@ -286,12 +270,9 @@ struct Mark: Codable, Identifiable {
         } else {
             self.weight = nil
         }
-        self.subjectId = try? container.decodeIfPresent(String.self, forKey: .subjectId)
         self.isNew = try? container.decodeIfPresent(Bool.self, forKey: .isNew)
         self.calculatedMarkText = try? container.decodeIfPresent(String.self, forKey: .calculatedMarkText)
         self.classRankText = try? container.decodeIfPresent(String.self, forKey: .classRankText)
-        self.teacherId = try? container.decodeIfPresent(String.self, forKey: .teacherId)
-        self.editDate = try? container.decodeIfPresent(String.self, forKey: .editDate)
     }
 }
 
@@ -395,12 +376,10 @@ struct Homework: Decodable, Identifiable {
     let closed: Bool?
     let electronic: Bool?
     let hour: Int?
-    let schoolClass: HomeworkRef?
     let group: HomeworkRef?
     let subject: HomeworkRef?
     let teacher: HomeworkRef?
     let attachments: [KomensAttachment]?
-    let finished: Bool?
 
     var startDate: Date? { BakiDate.parse(dateStart) }
     var dueDate: Date? { BakiDate.parse(dateEnd) }
@@ -429,12 +408,10 @@ struct Homework: Decodable, Identifiable {
         case closed = "Closed"
         case electronic = "Electronic"
         case hour = "Hour"
-        case schoolClass = "Class"
         case group = "Group"
         case subject = "Subject"
         case teacher = "Teacher"
         case attachments = "Attachments"
-        case finished = "Finished"
     }
 }
 

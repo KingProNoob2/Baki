@@ -64,20 +64,9 @@ struct HomeworkScreen: View {
             if !store.hasLoaded && store.homeworks.isEmpty {
                 HomeworkSkeleton()
             } else if store.homeworks.isEmpty && store.loadFailed {
-                VStack(spacing: 8) {
-                    Image(systemName: "wifi.exclamationmark")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                    Text("Úkoly se nepodařilo načíst")
-                        .font(.footnote)
-                        .multilineTextAlignment(.center)
-                    Button("Zkusit znovu") {
-                        Task { await store.load() }
-                    }
-                    .tint(.blue)
+                WatchErrorView(message: "Úkoly se nepodařilo načíst") {
+                    Task { await store.load() }
                 }
-                .padding()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if pending.isEmpty && recentlyDone.isEmpty {
                 VStack(spacing: 6) {
                     Image(systemName: "checkmark.circle")

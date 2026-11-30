@@ -8,6 +8,28 @@ final class HomeworkStore {
     var loadFailed = false
     var toggleFailed = false
 
+    private var today: Date { Calendar.current.startOfDay(for: Date()) }
+
+    var pending: [Homework] {
+        homeworks
+            .filter { !$0.isDone && !$0.isClosed }
+            .sorted { ($0.dueDate ?? .distantFuture) < ($1.dueDate ?? .distantFuture) }
+    }
+
+    var overdue: [Homework] {
+        pending.filter { ($0.dueDate ?? .distantFuture) < today }
+    }
+
+    var upcoming: [Homework] {
+        pending.filter { ($0.dueDate ?? .distantFuture) >= today }
+    }
+
+    var finished: [Homework] {
+        homeworks
+            .filter { $0.isDone || $0.isClosed }
+            .sorted { ($0.dueDate ?? .distantPast) > ($1.dueDate ?? .distantPast) }
+    }
+
     func load() async {
         isLoading = true
         defer {
@@ -45,6 +67,7 @@ final class HomeworkStore {
     }
 }
 
+#if os(iOS)
 struct HomeworkScreen: View {
     private enum Mode: String, CaseIterable, Identifiable {
         case current = "Aktuální"
@@ -69,14 +92,10 @@ struct HomeworkScreen: View {
     @State private var selectedHomeworkID: String?
 
     private var usesDuoSplit: Bool {
-        #if os(iOS)
         allowsDuoSplit && DuoEnvironment.isInnerDisplay(
             horizontalSizeClass: horizontalSizeClass,
             verticalSizeClass: verticalSizeClass
         )
-        #else
-        false
-        #endif
     }
 
     private var resolvedSelectedHomeworkID: String? {
@@ -84,31 +103,9 @@ struct HomeworkScreen: View {
             return selectedHomeworkID
         }
         if mode == .current {
-            return pending.first?.id
+            return store.pending.first?.id
         }
-        return pending.first?.id ?? finished.first?.id
-    }
-
-    private var today: Date { Calendar.current.startOfDay(for: Date()) }
-
-    private var pending: [Homework] {
-        store.homeworks
-            .filter { !$0.isDone && !$0.isClosed }
-            .sorted { ($0.dueDate ?? .distantFuture) < ($1.dueDate ?? .distantFuture) }
-    }
-
-    private var overdue: [Homework] {
-        pending.filter { ($0.dueDate ?? .distantFuture) < today }
-    }
-
-    private var upcoming: [Homework] {
-        pending.filter { ($0.dueDate ?? .distantFuture) >= today }
-    }
-
-    private var finished: [Homework] {
-        store.homeworks
-            .filter { $0.isDone || $0.isClosed }
-            .sorted { ($0.dueDate ?? .distantPast) > ($1.dueDate ?? .distantPast) }
+        return store.pending.first?.id ?? store.finished.first?.id
     }
 
     var body: some View {
@@ -124,7 +121,6 @@ struct HomeworkScreen: View {
             } else if store.homeworks.isEmpty {
                 ContentUnavailableView("Žádné úkoly", systemImage: "checklist")
             } else {
-                #if os(iOS)
                 DuoAdaptiveSplit(primaryRatio: 0.45) {
                     list
                 } primary: {
@@ -132,9 +128,6 @@ struct HomeworkScreen: View {
                 } secondary: {
                     detailPane
                 }
-                #else
-                list
-                #endif
             }
         }
         .navigationTitle("Úkoly")
@@ -167,7 +160,7 @@ struct HomeworkScreen: View {
 
     private var list: some View {
         GroupedList {
-            if mode == .current && pending.isEmpty {
+            if mode == .current && store.pending.isEmpty {
                 ContentUnavailableView(
                     "Vše hotovo",
                     systemImage: "checkmark.circle",
@@ -176,21 +169,21 @@ struct HomeworkScreen: View {
                 .listRowBackground(Color.clear)
             }
 
-            if !overdue.isEmpty {
+            if !store.overdue.isEmpty {
                 Section("Po termínu") {
-                    rows(overdue)
+                    rows(store.overdue)
                 }
             }
 
-            if !upcoming.isEmpty {
+            if !store.upcoming.isEmpty {
                 Section("K odevzdání") {
-                    rows(upcoming)
+                    rows(store.upcoming)
                 }
             }
 
-            if mode == .all && !finished.isEmpty {
+            if mode == .all && !store.finished.isEmpty {
                 Section("Hotové") {
-                    rows(finished)
+                    rows(store.finished)
                 }
             }
         }
@@ -220,6 +213,7 @@ struct HomeworkScreen: View {
                         HomeworkRow(homework: homework) {
                             Task { await store.toggleDone(homework) }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -296,6 +290,7 @@ private struct HomeworkRow: View {
         .opacity(homework.isDone || homework.isClosed ? 0.6 : 1)
     }
 }
+#endif
 
 struct DueLabel: View {
     let homework: Homework
@@ -323,12 +318,13 @@ struct DueLabel: View {
         case 1: return ("Zítra", .orange)
         case 2...6:
             let weekday = due.formatted(.dateTime.weekday(.wide).locale(Locale(identifier: "cs_CZ")))
-            return (weekday.prefix(1).uppercased() + weekday.dropFirst(), .secondary)
+            return (weekday.capitalizedFirst, .secondary)
         default: return ("Do \(date)", .secondary)
         }
     }
 }
 
+#if os(iOS)
 struct HomeworkDetailView: View {
     let store: HomeworkStore
     let homeworkID: String
@@ -362,7 +358,7 @@ struct HomeworkDetailView: View {
                     Text("Bez textu")
                         .foregroundStyle(.secondary)
                 } else {
-                    Text(Self.linkified(text))
+                    Text(text.linkified())
                         .textSelection(.enabled)
                 }
             }
@@ -455,19 +451,5 @@ struct HomeworkDetailView: View {
         .groupedList()
         .duoDetailNavigationTitle(homework.subjectName, isEmbeddedInSplit: isEmbeddedInSplit, inline: false)
     }
-
-    static func linkified(_ text: String) -> AttributedString {
-        var attributed = AttributedString(text)
-        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
-            return attributed
-        }
-        let range = NSRange(text.startIndex..., in: text)
-        for match in detector.matches(in: text, range: range) {
-            guard let url = match.url,
-                  let stringRange = Range(match.range, in: text),
-                  let attributedRange = Range(stringRange, in: attributed) else { continue }
-            attributed[attributedRange].link = url
-        }
-        return attributed
-    }
 }
+#endif

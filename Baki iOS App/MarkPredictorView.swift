@@ -47,7 +47,7 @@ struct MarkPredictorView: View {
     }
 
     private var existingMarks: [Mark] {
-        MarksScreen.sortedNewestFirst(item).marks
+        MarksLogic.sortedNewestFirst(item).marks
     }
 
     var body: some View {
@@ -249,6 +249,7 @@ struct MarkPredictorView: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(existingMarks) { mark in
+                    #if os(iOS)
                     NavigationLink {
                         MarkDetailView(
                             mark: mark,
@@ -259,6 +260,9 @@ struct MarkPredictorView: View {
                     } label: {
                         existingMarkRow(mark)
                     }
+                    #else
+                    existingMarkRow(mark)
+                    #endif
                 }
             }
         }
@@ -321,13 +325,14 @@ struct MarkPredictorView: View {
     // MARK: - Calculation Helpers
 
     /// Predicted minus current average; lower is better in the Czech grading scale.
-    private var changeText: (text: String, color: Color, delta: Double)? {
+    private var changeText: (text: String, color: Color)? {
         guard let predicted, let current = currentAverage,
-              let new = Self.number(predicted), let old = Self.number(current) else { return nil }
+              let new = MarkColor.parseAverage(predicted),
+              let old = MarkColor.parseAverage(current) else { return nil }
         let delta = new - old
-        guard abs(delta) >= 0.005 else { return ("beze změny", .secondary, 0) }
+        guard abs(delta) >= 0.005 else { return ("beze změny", .secondary) }
         let text = delta.formatted(.number.precision(.fractionLength(2)).sign(strategy: .always()).locale(Locale(identifier: "cs_CZ")))
-        return (text, delta < 0 ? .green : .red, delta)
+        return (text, delta < 0 ? .green : .red)
     }
 
     /// Weighted average of the existing marks plus the hypothetical ones, formatted like the server's
@@ -369,18 +374,5 @@ struct MarkPredictorView: View {
         }
         guard let value = Double(trimmed), (1...5).contains(value) else { return nil }
         return value
-    }
-
-    private static func number(_ text: String) -> Double? {
-        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: ",", with: ".")
-        if let direct = Double(cleaned) {
-            return direct
-        }
-        let pattern = #"[0-9]+(\.[0-9]+)?"#
-        if let match = cleaned.range(of: pattern, options: .regularExpression) {
-            return Double(cleaned[match])
-        }
-        return nil
     }
 }

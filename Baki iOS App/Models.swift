@@ -181,7 +181,6 @@ struct Change: Codable {
     let description: String?
     let time: String?
     let typeName: String?
-    let typeAbbrev: String?
 
     var displayDescription: String {
         description ?? typeName ?? changeType ?? "Změna výuky"
@@ -198,7 +197,6 @@ struct Change: Codable {
         case description = "Description"
         case time = "Time"
         case typeName = "TypeName"
-        case typeAbbrev = "TypeAbbrev"
     }
 }
 
@@ -216,7 +214,6 @@ struct SubjectMarks: Codable, Identifiable {
     let subject: Subject
     let averageText: String?
     let subjectNote: String?
-    let temporaryMarkNote: String?
     let pointsOnly: Bool?
     let markPredictionEnabled: Bool?
 
@@ -225,7 +222,6 @@ struct SubjectMarks: Codable, Identifiable {
         case subject = "Subject"
         case averageText = "AverageText"
         case subjectNote = "SubjectNote"
-        case temporaryMarkNote = "TemporaryMarkNote"
         case pointsOnly = "PointsOnly"
         case markPredictionEnabled = "MarkPredictionEnabled"
     }
@@ -237,15 +233,10 @@ struct Mark: Codable, Identifiable {
     let caption: String?
     let theme: String?
     let markText: String?
-    let type: String?
-    let typeNote: String?
     let weight: Int?
-    let subjectId: String?
     let isNew: Bool?
     let calculatedMarkText: String?
     let classRankText: String?
-    let teacherId: String?
-    let editDate: String?
 
     var displayText: String { markText ?? "" }
 
@@ -259,15 +250,10 @@ struct Mark: Codable, Identifiable {
         case caption = "Caption"
         case theme = "Theme"
         case markText = "MarkText"
-        case type = "Type"
-        case typeNote = "TypeNote"
         case weight = "Weight"
-        case subjectId = "SubjectId"
         case isNew = "IsNew"
         case calculatedMarkText = "CalculatedMarkText"
         case classRankText = "ClassRankText"
-        case teacherId = "TeacherId"
-        case editDate = "EditDate"
     }
 
     init(from decoder: Decoder) throws {
@@ -277,8 +263,6 @@ struct Mark: Codable, Identifiable {
         self.caption = try? container.decodeIfPresent(String.self, forKey: .caption)
         self.theme = try? container.decodeIfPresent(String.self, forKey: .theme)
         self.markText = try? container.decodeIfPresent(String.self, forKey: .markText)
-        self.type = try? container.decodeIfPresent(String.self, forKey: .type)
-        self.typeNote = try? container.decodeIfPresent(String.self, forKey: .typeNote)
         if let intWeight = try? container.decodeIfPresent(Int.self, forKey: .weight) {
             self.weight = intWeight
         } else if let doubleWeight = try? container.decodeIfPresent(Double.self, forKey: .weight) {
@@ -286,12 +270,9 @@ struct Mark: Codable, Identifiable {
         } else {
             self.weight = nil
         }
-        self.subjectId = try? container.decodeIfPresent(String.self, forKey: .subjectId)
         self.isNew = try? container.decodeIfPresent(Bool.self, forKey: .isNew)
         self.calculatedMarkText = try? container.decodeIfPresent(String.self, forKey: .calculatedMarkText)
         self.classRankText = try? container.decodeIfPresent(String.self, forKey: .classRankText)
-        self.teacherId = try? container.decodeIfPresent(String.self, forKey: .teacherId)
-        self.editDate = try? container.decodeIfPresent(String.self, forKey: .editDate)
     }
 }
 
@@ -383,11 +364,9 @@ struct KomensSender: Codable, Identifiable {
 
 struct KomensMessageTypesResponse: Decodable {
     let messageTypes: [KomensMessageTypeOption]
-    let recipients: [KomensRecipient]?
 
     enum CodingKeys: String, CodingKey {
         case messageTypes = "MessageTypes"
-        case recipients = "Recipients"
     }
 }
 
@@ -398,7 +377,6 @@ struct KomensMessageTypeOption: Decodable, Identifiable, Hashable {
     let showEmailNotification: Bool?
     let hasTitle: Bool?
     let recipientsTypes: [KomensRecipientType]
-    let superType: String?
     let showConfirmation: Bool?
 
     enum CodingKeys: String, CodingKey {
@@ -407,7 +385,6 @@ struct KomensMessageTypeOption: Decodable, Identifiable, Hashable {
         case showEmailNotification = "ShowEmailNotification"
         case hasTitle = "HasTitle"
         case recipientsTypes = "RecipientsTypes"
-        case superType = "SuperType"
         case showConfirmation = "ShowConfirmation"
     }
 }
@@ -417,7 +394,6 @@ struct KomensRecipientType: Decodable, Identifiable, Hashable {
     let code: String
     let name: String
     let showCopyForClassTeacher: Bool?
-    let showCopyForDirector: Bool?
     let showCopyForParent: Bool?
     let typeOfSelection: String?
     let recipients: [KomensRecipient]
@@ -426,7 +402,6 @@ struct KomensRecipientType: Decodable, Identifiable, Hashable {
         case code = "Code"
         case name = "Name"
         case showCopyForClassTeacher = "ShowCopyForClassTeacher"
-        case showCopyForDirector = "ShowCopyForDirector"
         case showCopyForParent = "ShowCopyForParent"
         case typeOfSelection = "TypeOfSelection"
         case recipients = "Recipients"
@@ -546,12 +521,10 @@ struct Homework: Decodable, Identifiable {
     let closed: Bool?
     let electronic: Bool?
     let hour: Int?
-    let schoolClass: HomeworkRef?
     let group: HomeworkRef?
     let subject: HomeworkRef?
     let teacher: HomeworkRef?
     let attachments: [KomensAttachment]?
-    let finished: Bool?
 
     var startDate: Date? { BakiDate.parse(dateStart) }
     var dueDate: Date? { BakiDate.parse(dateEnd) }
@@ -580,12 +553,10 @@ struct Homework: Decodable, Identifiable {
         case closed = "Closed"
         case electronic = "Electronic"
         case hour = "Hour"
-        case schoolClass = "Class"
         case group = "Group"
         case subject = "Subject"
         case teacher = "Teacher"
         case attachments = "Attachments"
-        case finished = "Finished"
     }
 }
 
@@ -693,10 +664,8 @@ struct SubjectAbsence: Decodable, Identifiable {
 struct UserInfo: Decodable {
     let fullName: String?
     let schoolOrganizationName: String?
-    let userType: String?
     let userTypeText: String?
     let schoolClass: HomeworkRef?
-    let studyYear: Int?
 
     var schoolName: String? {
         let name = schoolOrganizationName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -717,10 +686,8 @@ struct UserInfo: Decodable {
     enum CodingKeys: String, CodingKey {
         case fullName = "FullName"
         case schoolOrganizationName = "SchoolOrganizationName"
-        case userType = "UserType"
         case userTypeText = "UserTypeText"
         case schoolClass = "Class"
-        case studyYear = "StudyYear"
     }
 }
 
@@ -748,7 +715,6 @@ struct CertificateTerm: Decodable, Identifiable {
     let schoolYear: String
     let semester: String
     let semesterName: String?
-    let repeated: Bool?
     let closed: Bool?
     let achievementText: String?
     let marksAverage: Double?
@@ -765,7 +731,6 @@ struct CertificateTerm: Decodable, Identifiable {
         case schoolYear = "SchoolYear"
         case semester = "Semester"
         case semesterName = "SemesterName"
-        case repeated = "Repeated"
         case closed = "Closed"
         case achievementText = "AchievementText"
         case marksAverage = "MarksAverage"
@@ -784,7 +749,6 @@ struct CertificateTerm: Decodable, Identifiable {
         self.schoolYear = (try? container.decodeIfPresent(String.self, forKey: .schoolYear)) ?? ""
         self.semester = (try? container.decodeIfPresent(String.self, forKey: .semester)) ?? ""
         self.semesterName = try? container.decodeIfPresent(String.self, forKey: .semesterName)
-        self.repeated = try? container.decodeIfPresent(Bool.self, forKey: .repeated)
         self.closed = try? container.decodeIfPresent(Bool.self, forKey: .closed)
         self.achievementText = try? container.decodeIfPresent(String.self, forKey: .achievementText)
         if let d = try? container.decodeIfPresent(Double.self, forKey: .marksAverage) {
@@ -846,6 +810,24 @@ struct CertificateTerm: Decodable, Identifiable {
     func subject(for subjectId: String) -> Subject? {
         subjects.first { $0.id == subjectId }
     }
+
+    func subjectDisplay(for mark: FinalMark) -> (name: String, abbrev: String?) {
+        let subject = subject(for: mark.subjectId)
+        let name = subject?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let abbrev = subject?.abbrev.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let displayName = !name.isEmpty ? name : (!abbrev.isEmpty ? abbrev : "Předmět")
+        let shownAbbrev = !abbrev.isEmpty && abbrev != displayName ? abbrev : nil
+        return (displayName, shownAbbrev)
+    }
+
+    static func sortedNewestFirst(_ terms: [CertificateTerm]) -> [CertificateTerm] {
+        terms.sorted { t1, t2 in
+            if t1.schoolYear != t2.schoolYear {
+                return t1.schoolYear > t2.schoolYear
+            }
+            return t1.semester > t2.semester
+        }
+    }
 }
 
 struct FinalMark: Decodable, Identifiable {
@@ -853,14 +835,12 @@ struct FinalMark: Decodable, Identifiable {
     let markText: String
     let subjectId: String
     let markDate: String?
-    let editDate: String?
 
     enum CodingKeys: String, CodingKey {
         case id = "Id"
         case markText = "MarkText"
         case subjectId = "SubjectId"
         case markDate = "MarkDate"
-        case editDate = "EditDate"
     }
 }
 
@@ -882,9 +862,7 @@ struct SubjectInfo: Decodable, Identifiable, Hashable {
     let subjectID: String
     let subjectName: String
     let subjectAbbrev: String
-    let teacherID: String?
     let teacherName: String?
-    let teacherAbbrev: String?
 
     var displayName: String {
         subjectName.isEmpty ? (subjectAbbrev.isEmpty ? "Předmět" : subjectAbbrev) : subjectName
@@ -898,25 +876,19 @@ struct SubjectInfo: Decodable, Identifiable, Hashable {
         subjectID: String,
         subjectName: String,
         subjectAbbrev: String,
-        teacherID: String? = nil,
-        teacherName: String? = nil,
-        teacherAbbrev: String? = nil
+        teacherName: String? = nil
     ) {
         self.subjectID = subjectID
         self.subjectName = subjectName
         self.subjectAbbrev = subjectAbbrev
-        self.teacherID = teacherID
         self.teacherName = teacherName
-        self.teacherAbbrev = teacherAbbrev
     }
 
     enum CodingKeys: String, CodingKey {
         case subjectID = "SubjectID"
         case subjectName = "SubjectName"
         case subjectAbbrev = "SubjectAbbrev"
-        case teacherID = "TeacherID"
         case teacherName = "TeacherName"
-        case teacherAbbrev = "TeacherAbbrev"
     }
 
     init(from decoder: Decoder) throws {
@@ -927,12 +899,8 @@ struct SubjectInfo: Decodable, Identifiable, Hashable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         self.subjectAbbrev = ((try? c.decodeIfPresent(String.self, forKey: .subjectAbbrev)) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let tId = (try? c.decodeIfPresent(String.self, forKey: .teacherID))?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.teacherID = tId?.isEmpty == false ? tId : nil
         let tName = (try? c.decodeIfPresent(String.self, forKey: .teacherName))?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.teacherName = tName?.isEmpty == false ? tName : nil
-        let tAbbrev = (try? c.decodeIfPresent(String.self, forKey: .teacherAbbrev))?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.teacherAbbrev = tAbbrev?.isEmpty == false ? tAbbrev : nil
     }
 }
 

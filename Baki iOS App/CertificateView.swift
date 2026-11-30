@@ -1,18 +1,5 @@
+#if os(iOS)
 import SwiftUI
-
-#if !os(macOS)
-extension View {
-    fileprivate func certificateListStyle() -> some View {
-        listStyle(.insetGrouped)
-    }
-}
-#else
-extension View {
-    fileprivate func certificateListStyle() -> some View {
-        self
-    }
-}
-#endif
 
 /// Vysvědčení (iOS): zobrazuje závěrečné známky ze všech pololetí studia.
 struct CertificateScreen: View {
@@ -46,7 +33,6 @@ struct CertificateScreen: View {
                     description: Text("Škola zatím nezveřejnila žádné vysvědčení.")
                 )
             } else {
-                #if os(iOS)
                 DuoAdaptiveSplit(primaryRatio: 0.42) {
                     compactList
                 } primary: {
@@ -54,9 +40,6 @@ struct CertificateScreen: View {
                 } secondary: {
                     marksColumn
                 }
-                #else
-                compactList
-                #endif
             }
         }
         .navigationTitle("Vysvědčení")
@@ -75,10 +58,9 @@ struct CertificateScreen: View {
                 marksSection(term)
             }
         }
-        .certificateListStyle()
+        .listStyle(.insetGrouped)
     }
 
-    #if os(iOS)
     private var summaryColumn: some View {
         List {
             if terms.count > 1 {
@@ -89,7 +71,7 @@ struct CertificateScreen: View {
                 summarySection(term)
             }
         }
-        .certificateListStyle()
+        .listStyle(.insetGrouped)
     }
 
     private var marksColumn: some View {
@@ -98,9 +80,8 @@ struct CertificateScreen: View {
                 marksSection(term)
             }
         }
-        .certificateListStyle()
+        .listStyle(.insetGrouped)
     }
-    #endif
 
     // MARK: - Sections
 
@@ -251,20 +232,17 @@ struct CertificateScreen: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(term.finalMarks) { mark in
-                    let subject = term.subject(for: mark.subjectId)
-                    let name = subject?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    let abbrev = subject?.abbrev.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    let displayName = !name.isEmpty ? name : (!abbrev.isEmpty ? abbrev : "Předmět")
+                    let subject = term.subjectDisplay(for: mark)
 
                     HStack(spacing: 12) {
                         MarkBadge(text: mark.markText)
 
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(displayName)
+                            Text(subject.name)
                                 .font(.body.weight(.medium))
                                 .lineLimit(2)
 
-                            if !abbrev.isEmpty && abbrev != displayName {
+                            if let abbrev = subject.abbrev {
                                 Text(abbrev)
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
@@ -301,12 +279,7 @@ struct CertificateScreen: View {
 
         do {
             let fetched = try await BakiClient.shared.fetchFinalMarks()
-            terms = fetched.sorted { t1, t2 in
-                if t1.schoolYear != t2.schoolYear {
-                    return t1.schoolYear > t2.schoolYear
-                }
-                return t1.semester > t2.semester
-            }
+            terms = CertificateTerm.sortedNewestFirst(fetched)
             loadFailed = false
             if selectedTermId == nil {
                 selectedTermId = terms.first?.id
@@ -316,3 +289,4 @@ struct CertificateScreen: View {
         }
     }
 }
+#endif

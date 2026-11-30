@@ -17,24 +17,10 @@ struct MacAbsenceView: View {
     @State private var loadFailed = false
     @State private var mode: Mode = SavedMode.load("absence", default: .days)
 
-    private var days: [AbsenceDay] {
-        (response?.absences ?? [])
-            .filter { !$0.isEmpty }
-            .sorted { ($0.parsedDate ?? .distantPast) > ($1.parsedDate ?? .distantPast) }
-    }
-
-    private var subjects: [SubjectAbsence] {
-        (response?.absencesPerSubject ?? []).sorted { $0.percentage > $1.percentage }
-    }
-
+    private var days: [AbsenceDay] { response?.nonEmptyDays ?? [] }
+    private var subjects: [SubjectAbsence] { response?.sortedSubjects ?? [] }
     private var threshold: Double? { response?.percentageThreshold }
-
-    private var totals: [(AbsenceKind, Int)] {
-        let allDays = response?.absences ?? []
-        return AbsenceKind.allCases
-            .map { kind in (kind, allDays.reduce(0) { $0 + kind.count(in: $1) }) }
-            .filter { $0.1 > 0 }
-    }
+    private var totals: [(AbsenceKind, Int)] { response?.totals ?? [] }
 
     var body: some View {
         Group {
@@ -113,7 +99,7 @@ struct MacAbsenceView: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             if let date = day.parsedDate {
-                Text(date.formatted(.dateTime.weekday(.wide).day().month(.wide).locale(Locale(identifier: "cs_CZ"))).capitalizedFirstLetter)
+                Text(date.formatted(.dateTime.weekday(.wide).day().month(.wide).locale(Locale(identifier: "cs_CZ"))).capitalizedFirst)
                     .font(.headline)
             } else {
                 Text(day.date)

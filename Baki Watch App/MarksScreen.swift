@@ -40,20 +40,9 @@ struct MarksScreen: View {
             if subjects.isEmpty && (!loaded || isLoading) {
                 MarksSkeleton()
             } else if subjects.isEmpty && loadFailed {
-                VStack(spacing: 8) {
-                    Image(systemName: "wifi.exclamationmark")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                    Text("Známky se nepodařilo načíst")
-                        .font(.footnote)
-                        .multilineTextAlignment(.center)
-                    Button("Zkusit znovu") {
-                        Task { await loadMarks() }
-                    }
-                    .tint(.blue)
+                WatchErrorView(message: "Známky se nepodařilo načíst") {
+                    Task { await loadMarks() }
                 }
-                .padding()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if subjects.isEmpty {
                 Text("Žádné známky")
                     .font(.footnote)
@@ -222,7 +211,6 @@ struct MarksScreen: View {
             subject: item.subject,
             averageText: item.averageText,
             subjectNote: item.subjectNote,
-            temporaryMarkNote: item.temporaryMarkNote,
             pointsOnly: item.pointsOnly,
             markPredictionEnabled: item.markPredictionEnabled
         )
@@ -328,7 +316,7 @@ struct MarksScreen: View {
         do {
             let response = try await BakiClient.shared.fetchMarks()
             subjects = response.subjects.map(Self.sortedNewestFirst)
-            recentMarks = Self.makeRecentMarks(from: response.subjects)
+            recentMarks = Self.makeRecentMarks(from: subjects)
             loadFailed = false
         } catch {
             if subjects.isEmpty { loadFailed = true }

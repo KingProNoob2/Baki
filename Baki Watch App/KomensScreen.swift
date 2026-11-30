@@ -18,20 +18,9 @@ struct KomensScreen: View {
             if entries.isEmpty && (!loaded || isLoading) {
                 MessagesSkeleton()
             } else if entries.isEmpty && loadFailed {
-                VStack(spacing: 8) {
-                    Image(systemName: "wifi.exclamationmark")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                    Text("Zprávy se nepodařilo načíst")
-                        .font(.footnote)
-                        .multilineTextAlignment(.center)
-                    Button("Zkusit znovu") {
-                        Task { await loadMessages() }
-                    }
-                    .tint(.blue)
+                WatchErrorView(message: "Zprávy se nepodařilo načíst") {
+                    Task { await loadMessages() }
                 }
-                .padding()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if entries.isEmpty {
                 Text("Žádné zprávy")
                     .font(.footnote)

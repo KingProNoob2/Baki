@@ -12,12 +12,7 @@ struct MacCertificateView: View {
     @State private var selection: String?
 
     private var subtitle: String {
-        switch terms.count {
-        case 0: return "Žádné vysvědčení"
-        case 1: return "1 pololetí"
-        case 2...4: return "\(terms.count) pololetí"
-        default: return "\(terms.count) pololetí"
-        }
+        terms.isEmpty ? "Žádné vysvědčení" : "\(terms.count) pololetí"
     }
 
     var body: some View {
@@ -65,12 +60,7 @@ struct MacCertificateView: View {
 
         do {
             let fetched = try await BakiClient.shared.fetchFinalMarks()
-            terms = fetched.sorted { t1, t2 in
-                if t1.schoolYear != t2.schoolYear {
-                    return t1.schoolYear > t2.schoolYear
-                }
-                return t1.semester > t2.semester
-            }
+            terms = CertificateTerm.sortedNewestFirst(fetched)
             loadFailed = false
             if selection == nil, let first = terms.first {
                 selection = first.id
@@ -191,18 +181,15 @@ struct MacCertificateDetailView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(term.finalMarks) { mark in
-                        let subject = term.subject(for: mark.subjectId)
-                        let name = subject?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                        let abbrev = subject?.abbrev.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                        let displayName = !name.isEmpty ? name : (!abbrev.isEmpty ? abbrev : "Předmět")
+                        let subject = term.subjectDisplay(for: mark)
 
                         HStack(spacing: 12) {
                             MarkBadge(text: mark.markText)
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(displayName)
+                                Text(subject.name)
                                     .font(.body.weight(.medium))
-                                if !abbrev.isEmpty && abbrev != displayName {
+                                if let abbrev = subject.abbrev {
                                     Text(abbrev)
                                         .font(.subheadline)
                                         .foregroundStyle(.secondary)

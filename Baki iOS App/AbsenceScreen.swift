@@ -63,6 +63,26 @@ enum AbsenceKind: CaseIterable {
     }
 }
 
+extension AbsenceResponse {
+    var nonEmptyDays: [AbsenceDay] {
+        (absences ?? [])
+            .filter { !$0.isEmpty }
+            .sorted { ($0.parsedDate ?? .distantPast) > ($1.parsedDate ?? .distantPast) }
+    }
+
+    var sortedSubjects: [SubjectAbsence] {
+        (absencesPerSubject ?? []).sorted { $0.percentage > $1.percentage }
+    }
+
+    var totals: [(AbsenceKind, Int)] {
+        let allDays = absences ?? []
+        return AbsenceKind.allCases
+            .map { kind in (kind, allDays.reduce(0) { $0 + kind.count(in: $1) }) }
+            .filter { $0.1 > 0 }
+    }
+}
+
+#if os(iOS)
 struct AbsenceScreen: View {
     private enum Mode: String, CaseIterable, Identifiable {
         case days = "Dny"
@@ -84,16 +104,8 @@ struct AbsenceScreen: View {
     @State private var loadFailed = false
     @State private var mode: Mode = SavedMode.load("absence", default: .days)
 
-    private var days: [AbsenceDay] {
-        (response?.absences ?? [])
-            .filter { !$0.isEmpty }
-            .sorted { ($0.parsedDate ?? .distantPast) > ($1.parsedDate ?? .distantPast) }
-    }
-
-    private var subjects: [SubjectAbsence] {
-        (response?.absencesPerSubject ?? []).sorted { $0.percentage > $1.percentage }
-    }
-
+    private var days: [AbsenceDay] { response?.nonEmptyDays ?? [] }
+    private var subjects: [SubjectAbsence] { response?.sortedSubjects ?? [] }
     private var threshold: Double? { response?.percentageThreshold }
 
     var body: some View {
@@ -109,7 +121,6 @@ struct AbsenceScreen: View {
             } else if response == nil {
                 ProgressView()
             } else {
-                #if os(iOS)
                 DuoAdaptiveSplit(primaryRatio: 0.42) {
                     list
                 } primary: {
@@ -117,9 +128,6 @@ struct AbsenceScreen: View {
                 } secondary: {
                     detailsList
                 }
-                #else
-                list
-                #endif
             }
         }
         .navigationTitle("Absence")
@@ -166,7 +174,6 @@ struct AbsenceScreen: View {
         .groupedList()
     }
 
-    #if os(iOS)
     private var summaryList: some View {
         GroupedList {
             Section {
@@ -190,13 +197,9 @@ struct AbsenceScreen: View {
         }
         .groupedList()
     }
-    #endif
 
     private var summary: some View {
-        let allDays = response?.absences ?? []
-        let totals = AbsenceKind.allCases
-            .map { kind in (kind, allDays.reduce(0) { $0 + kind.count(in: $1) }) }
-            .filter { $0.1 > 0 }
+        let totals = response?.totals ?? []
 
         return Group {
             if totals.isEmpty {
@@ -251,7 +254,7 @@ struct AbsenceScreen: View {
 
         return VStack(alignment: .leading, spacing: 6) {
             if let date {
-                Text(date.formatted(.dateTime.weekday(.wide).day().month(.wide).locale(Locale(identifier: "cs_CZ"))).capitalizedFirstLetter)
+                Text(date.formatted(.dateTime.weekday(.wide).day().month(.wide).locale(Locale(identifier: "cs_CZ"))).capitalizedFirst)
                     .font(.headline)
             } else {
                 Text(day.date)
@@ -338,9 +341,4 @@ struct AbsenceScreen: View {
         }
     }
 }
-
-extension String {
-    var capitalizedFirstLetter: String {
-        prefix(1).uppercased() + dropFirst()
-    }
-}
+#endif

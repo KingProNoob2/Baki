@@ -138,6 +138,7 @@ enum ThemesFormat {
     }
 }
 
+#if os(iOS)
 struct ThemesScreen: View {
     @State private var subjects: [SubjectInfo] = []
     @State private var selectedSubjectID: SubjectInfo.ID?
@@ -182,7 +183,6 @@ struct ThemesScreen: View {
             } else if filteredSubjects.isEmpty {
                 ContentUnavailableView.search(text: searchText)
             } else {
-                #if os(iOS)
                 DuoAdaptiveSplit(primaryRatio: 0.40) {
                     compactSubjectsList
                 } primary: {
@@ -195,9 +195,6 @@ struct ThemesScreen: View {
                         ContentUnavailableView("Vyberte předmět", systemImage: "book.pages")
                     }
                 }
-                #else
-                compactSubjectsList
-                #endif
             }
         }
         .navigationTitle("Témata")
@@ -231,7 +228,6 @@ struct ThemesScreen: View {
         .groupedList()
     }
 
-    #if os(iOS)
     private var splitSubjectsList: some View {
         GroupedList {
             Section {
@@ -254,7 +250,6 @@ struct ThemesScreen: View {
         }
         .groupedList()
     }
-    #endif
 
     private func subjectRow(_ subject: SubjectInfo, showsDisclosure: Bool = true) -> some View {
         HStack(spacing: 12) {
@@ -492,3 +487,4 @@ private struct ThemesDetailSkeleton: View {
         .skeletonPulse()
     }
 }
+#endif

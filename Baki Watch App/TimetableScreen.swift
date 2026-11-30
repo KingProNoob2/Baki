@@ -164,10 +164,21 @@ struct TimetableScreen: View {
         .accessibilityHint(isExpanded ? "Skryje hodiny" : "Zobrazí hodiny")
     }
 
+    private struct LessonRowItem: Identifiable {
+        let id: String
+        let atom: Atom
+    }
+
     @ViewBuilder
     private func lessonRows(for day: Day, in timetable: TimetableResponse?) -> some View {
-        let lessons = day.atoms.filter { $0.subjectId != nil || $0.change != nil }
-        ForEach(Array(lessons.enumerated()), id: \.offset) { _, atom in
+        let items = day.atoms
+            .filter { $0.subjectId != nil || $0.change != nil }
+            .enumerated()
+            .map { index, atom in
+                LessonRowItem(id: "\(day.date)|\(index)", atom: atom)
+            }
+        ForEach(items) { item in
+            let atom = item.atom
             let subject = timetable?.subject(id: atom.subjectId)
             let room = timetable?.room(id: atom.roomId)
             let hour = timetable?.hour(id: atom.hourId)

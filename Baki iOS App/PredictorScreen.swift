@@ -1,5 +1,6 @@
 import SwiftUI
 
+#if os(iOS)
 /// Předvídač (iOS): pick a subject, then play with hypothetical marks for it.
 struct PredictorScreen: View {
     @State private var subjects: [SubjectMarks] = []
@@ -32,7 +33,6 @@ struct PredictorScreen: View {
                     description: Text("Žádný předmět teď nepodporuje předpověď průměru.")
                 )
             } else {
-                #if os(iOS)
                 DuoAdaptiveSplit(primaryRatio: 0.40) {
                     compactSubjectsList
                 } primary: {
@@ -45,9 +45,6 @@ struct PredictorScreen: View {
                         ContentUnavailableView("Vyberte předmět", systemImage: "wand.and.sparkles")
                     }
                 }
-                #else
-                compactSubjectsList
-                #endif
             }
         }
         .navigationTitle("Předvídač")
@@ -74,7 +71,6 @@ struct PredictorScreen: View {
         .groupedList()
     }
 
-    #if os(iOS)
     private var splitSubjectsList: some View {
         GroupedList {
             Section {
@@ -99,7 +95,6 @@ struct PredictorScreen: View {
         }
         .groupedList()
     }
-    #endif
 
     private func load() async {
         isLoading = true
@@ -116,6 +111,7 @@ struct PredictorScreen: View {
         }
     }
 }
+#endif
 
 /// Subject name, its current average and how many marks it has.
 struct PredictorSubjectRow: View {
@@ -133,7 +129,7 @@ struct PredictorSubjectRow: View {
                 Text(name)
                     .font(.headline)
                     .lineLimit(1)
-                Text(MarksScreen.markCountText(item.marks.count))
+                Text(MarksLogic.markCountText(item.marks.count))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }

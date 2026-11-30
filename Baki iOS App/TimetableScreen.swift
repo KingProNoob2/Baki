@@ -7,6 +7,102 @@ enum LessonStatus: Equatable {
     case next(minutesUntil: Int)
 }
 
+struct TimetableLessonItem: Identifiable {
+    let id: String
+    let index: Int
+    let atom: Atom
+}
+
+enum TimetableLogic {
+    static let weekRange = -10...10
+
+    static let calendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.firstWeekday = 2
+        return calendar
+    }()
+
+    static let shortDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "cs_CZ")
+        formatter.dateFormat = "d. M."
+        return formatter
+    }()
+
+    static var todayWeekday: Int {
+        let weekday = (Calendar.current.component(.weekday, from: Date()) + 5) % 7 + 1
+        return weekday >= 6 ? 1 : weekday
+    }
+
+    static var todayWeekOffset: Int {
+        let weekday = (Calendar.current.component(.weekday, from: Date()) + 5) % 7 + 1
+        return weekday >= 6 ? 1 : 0
+    }
+
+    static func weekInterval(for offset: Int) -> DateInterval? {
+        guard let shifted = calendar.date(byAdding: .weekOfYear, value: offset, to: Date()) else { return nil }
+        return calendar.dateInterval(of: .weekOfYear, for: shifted)
+    }
+
+    static func initialWeeks() -> [Int: TimetableResponse] {
+        guard let cached = CredentialStorage.cachedTimetable else { return [:] }
+        for offset in [0, 1] {
+            if let week = weekInterval(for: offset),
+               cached.days.contains(where: { BakiDate.parse($0.date).map(week.contains) == true }) {
+                return [offset: cached]
+            }
+        }
+        return [:]
+    }
+
+    static func weekRangeText(for offset: Int) -> String? {
+        guard let start = weekInterval(for: offset)?.start,
+              let friday = calendar.date(byAdding: .day, value: 4, to: start) else { return nil }
+        return "\(shortDateFormatter.string(from: start)) – \(shortDateFormatter.string(from: friday))"
+    }
+
+    static func lessonRowID(day: Day, index: Int) -> String {
+        "\(day.date)|\(index)"
+    }
+
+    static func lessonItems(from lessons: [Atom], in day: Day) -> [TimetableLessonItem] {
+        lessons.enumerated().map { index, atom in
+            TimetableLessonItem(id: lessonRowID(day: day, index: index), index: index, atom: atom)
+        }
+    }
+
+    static func lessons(in day: Day) -> [Atom] {
+        day.atoms.filter { $0.subjectId != nil || $0.change != nil }
+    }
+
+    static func statuses(for lessons: [Atom], in day: Day, timetable: TimetableResponse?, now: Date) -> [Int: LessonStatus] {
+        guard let date = BakiDate.parse(day.date), Calendar.current.isDateInToday(date) else { return [:] }
+
+        var result: [Int: LessonStatus] = [:]
+        var foundNext = false
+        for (index, atom) in lessons.enumerated() {
+            guard let hour = timetable?.hour(id: atom.hourId), let dates = hour.dates(on: date) else { continue }
+            if dates.end <= now {
+                result[index] = .past
+            } else if dates.start <= now && !atom.isCancelled {
+                let total = dates.end.timeIntervalSince(dates.start)
+                let progress = total > 0 ? now.timeIntervalSince(dates.start) / total : 0
+                let minutesLeft = Int(ceil(dates.end.timeIntervalSince(now) / 60))
+                result[index] = .active(progress: progress, minutesLeft: minutesLeft)
+            } else if !foundNext && !atom.isCancelled && dates.start > now {
+                foundNext = true
+                result[index] = .next(minutesUntil: Int(ceil(dates.start.timeIntervalSince(now) / 60)))
+            }
+        }
+        return result
+    }
+
+    static func isToday(_ day: Day) -> Bool {
+        BakiDate.parse(day.date).map(Calendar.current.isDateInToday) ?? false
+    }
+}
+
+#if os(iOS)
 struct TimetableScreen: View {
     fileprivate enum Mode: String, CaseIterable, Identifiable {
         case day = "Den"
@@ -22,20 +118,18 @@ struct TimetableScreen: View {
         }
     }
 
-    static let weekRange = -10...10
-
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.allowsDuoSplit) private var allowsDuoSplit
 
     @State private var mode: Mode = SavedMode.load("timetable", default: .day)
-    @State private var weekOffset = Self.todayWeekOffset
-    @State private var selectedWeekday = Self.todayWeekday
-    #if os(iOS)
-    @State private var dayScrollPosition = ScrollPosition(id: Self.todayWeekday)
+    @State private var weekOffset = TimetableLogic.todayWeekOffset
+    @State private var selectedWeekday = TimetableLogic.todayWeekday
+    @State private var dayScrollPosition = ScrollPosition(id: TimetableLogic.todayWeekday)
     @State private var dayHeights: [Int: CGFloat] = [:]
-    #endif
-    @State private var weeks: [Int: TimetableResponse] = Self.initialWeeks()
+    @State private var scrollContainerSize: CGSize = .zero
+    @State private var expandedViewportHeight: CGFloat = 0
+    @State private var weeks: [Int: TimetableResponse] = TimetableLogic.initialWeeks()
     @State private var weekVersions: [Int: Int] = [:]
     @State private var loadedWeeks: Set<Int> = []
     /// Mirrors !isShowingToday but changes inside withAnimation, so only the toolbar animates.
@@ -52,26 +146,26 @@ struct TimetableScreen: View {
         }
     }
 
-    #if os(iOS)
     nonisolated private struct DayPageGeometry: Equatable, Sendable {
         let weekOffset: Int
         let height: CGFloat
     }
-    #endif
+
+    nonisolated private struct ScrollViewportGeometry: Equatable, Sendable {
+        let containerWidth: CGFloat
+        let containerHeight: CGFloat
+        let safeHeight: CGFloat
+    }
 
     private var usesDuoSplit: Bool {
-        #if os(iOS)
         allowsDuoSplit && DuoEnvironment.isInnerDisplay(
             horizontalSizeClass: horizontalSizeClass,
             verticalSizeClass: verticalSizeClass
         )
-        #else
-        false
-        #endif
     }
 
     private var isShowingToday: Bool {
-        weekOffset == Self.todayWeekOffset && (mode == .week || selectedWeekday == Self.todayWeekday)
+        weekOffset == TimetableLogic.todayWeekOffset && (mode == .week || selectedWeekday == TimetableLogic.todayWeekday)
     }
 
     /// The day shown in day mode, nil in week mode or before the week has loaded.
@@ -82,7 +176,7 @@ struct TimetableScreen: View {
 
     private func dayMenuTitle(for day: Day) -> String {
         guard let date = BakiDate.parse(day.date) else { return dayName(for: day) }
-        return "\(dayName(for: day)) \(Self.shortDateFormatter.string(from: date))"
+        return "\(dayName(for: day)) \(TimetableLogic.shortDateFormatter.string(from: date))"
     }
 
     /// Floating glass button showing the selected day; opens a system glass menu to pick another.
@@ -122,7 +216,6 @@ struct TimetableScreen: View {
     }
 
     var body: some View {
-        #if os(iOS)
         DuoAdaptiveSplit(primaryRatio: 0.48) {
             primaryPane
                 .duoFloatingOverlay(isVisible: selectedDay != nil) {
@@ -153,36 +246,10 @@ struct TimetableScreen: View {
         .task(id: weekOffset) {
             await loadTimetable(offset: weekOffset)
             for neighbour in [weekOffset + 1, weekOffset - 1]
-            where Self.weekRange.contains(neighbour) && weeks[neighbour] == nil {
+            where TimetableLogic.weekRange.contains(neighbour) && weeks[neighbour] == nil {
                 await loadTimetable(offset: neighbour)
             }
         }
-        #else
-        primaryPane
-            .duoFloatingOverlay(isVisible: selectedDay != nil) {
-                dayMenuButton
-            }
-            .navigationTitle("Rozvrh")
-            .onChange(of: mode) { SavedMode.save("timetable", mode) }
-            .onAppear { showsTodayButton = !isShowingToday }
-            .onChange(of: isShowingToday) { _, showing in
-                withAnimation { showsTodayButton = !showing }
-            }
-            .modifier(TimetableToolbarModifier(
-                showsTodayButton: showsTodayButton,
-                weekOffset: weekOffset,
-                mode: $mode,
-                goToToday: goToToday,
-                changeWeek: changeWeek
-            ))
-            .task(id: weekOffset) {
-                await loadTimetable(offset: weekOffset)
-                for neighbour in [weekOffset + 1, weekOffset - 1]
-                where Self.weekRange.contains(neighbour) && weeks[neighbour] == nil {
-                    await loadTimetable(offset: neighbour)
-                }
-            }
-        #endif
     }
 
     private var primaryPane: some View {
@@ -218,12 +285,12 @@ struct TimetableScreen: View {
         }
         guard usesDuoSplit,
               let timetable = weeks[weekOffset],
-              let day = selectedDay ?? timetable.days.first(where: { Self.isToday($0) }) ?? timetable.days.first else {
+              let day = selectedDay ?? timetable.days.first(where: { TimetableLogic.isToday($0) }) ?? timetable.days.first else {
             return nil
         }
-        let lessons = Self.lessons(in: day)
+        let lessons = TimetableLogic.lessons(in: day)
         guard !lessons.isEmpty else { return nil }
-        let statuses = Self.statuses(for: lessons, in: day, timetable: timetable, now: Date())
+        let statuses = TimetableLogic.statuses(for: lessons, in: day, timetable: timetable, now: Date())
         let preferredIndex = lessons.indices.first {
             if case .active = statuses[$0] { return true }
             return false
@@ -256,11 +323,23 @@ struct TimetableScreen: View {
 
     @ViewBuilder
     private func dayList(days: [Day], timetable: TimetableResponse?, now: Date) -> some View {
-        #if os(iOS)
         let activeWeekday = days.contains { $0.dayOfWeek == selectedWeekday } ? selectedWeekday : days[0].dayOfWeek
         let currentWeekOffset = weekOffset
         let version = weekVersions[weekOffset] ?? 0
         let minuteBucket = Int(now.timeIntervalSinceReferenceDate / 60)
+        // Keep ~8-lesson days clear of the large-title collapse dead zone where collapsing
+        // the nav bar expands the viewport past contentSize and snaps scroll offset back.
+        let largeTitleDeadZoneBuffer: CGFloat = 80
+        let minContentHeight: CGFloat? = {
+            guard expandedViewportHeight > 0, let activeHeight = dayHeights[activeWeekday], activeHeight > 0 else {
+                return nil
+            }
+            let totalHeight = activeHeight + 8 + 76
+            if totalHeight > expandedViewportHeight - 16 && totalHeight < expandedViewportHeight + largeTitleDeadZoneBuffer {
+                return expandedViewportHeight + largeTitleDeadZoneBuffer
+            }
+            return nil
+        }()
 
         // Top-level vertical ScrollView lets UINavigationController directly drive interactive
         // large-title collapse/expand and Liquid Glass scroll-edge blur, matching MarksScreen.
@@ -282,8 +361,12 @@ struct TimetableScreen: View {
                                 .padding(.horizontal, 8)
                         }
                         .equatable()
+                        .fixedSize(horizontal: false, vertical: true)
                         .onGeometryChange(for: DayPageGeometry.self) { [currentWeekOffset] proxy in
-                            DayPageGeometry(weekOffset: currentWeekOffset, height: proxy.size.height)
+                            DayPageGeometry(
+                                weekOffset: currentWeekOffset,
+                                height: proxy.size.width > 100 ? proxy.size.height : 0
+                            )
                         } action: { geo in
                             if geo.weekOffset == weekOffset, geo.height > 0,
                                abs((dayHeights[day.dayOfWeek] ?? 0) - geo.height) > 0.5 {
@@ -302,8 +385,25 @@ struct TimetableScreen: View {
             .duoClipHorizontalPager()
             .padding(.top, 8)
             .padding(.bottom, 76)
+            .frame(minHeight: minContentHeight, alignment: .top)
         }
         .background(Color(.systemGroupedBackground))
+        .onGeometryChange(for: ScrollViewportGeometry.self) { proxy in
+            ScrollViewportGeometry(
+                containerWidth: (proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing).rounded(),
+                containerHeight: (proxy.size.height + proxy.safeAreaInsets.top + proxy.safeAreaInsets.bottom).rounded(),
+                safeHeight: proxy.size.height
+            )
+        } action: { geo in
+            let size = CGSize(width: geo.containerWidth, height: geo.containerHeight)
+            guard geo.safeHeight > 0 else { return }
+            if size != scrollContainerSize {
+                scrollContainerSize = size
+                expandedViewportHeight = geo.safeHeight
+            } else if geo.safeHeight < expandedViewportHeight - 0.5 {
+                expandedViewportHeight = geo.safeHeight
+            }
+        }
         .refreshable { await loadTimetable(offset: weekOffset) }
         .onAppear {
             dayScrollPosition.scrollTo(id: activeWeekday)
@@ -328,16 +428,11 @@ struct TimetableScreen: View {
                 : (nextDays.first?.dayOfWeek ?? selectedWeekday)
             dayScrollPosition.scrollTo(id: target)
         }
-        #else
-        let day = days.first { $0.dayOfWeek == selectedWeekday } ?? days[0]
-        dayListBody(day, timetable: timetable, now: now)
-        #endif
     }
 
-    #if os(iOS)
     private func dayCardColumn(_ day: Day, timetable: TimetableResponse?, now: Date) -> some View {
-        let lessons = Self.lessons(in: day)
-        let statuses = Self.statuses(for: lessons, in: day, timetable: timetable, now: now)
+        let lessons = TimetableLogic.lessons(in: day)
+        let statuses = TimetableLogic.statuses(for: lessons, in: day, timetable: timetable, now: now)
 
         return VStack(alignment: .leading, spacing: 8) {
             dayHeader(day)
@@ -351,14 +446,15 @@ struct TimetableScreen: View {
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
                 } else {
-                    ForEach(Array(lessons.enumerated()), id: \.offset) { index, atom in
+                    let items = TimetableLogic.lessonItems(from: lessons, in: day)
+                    ForEach(items) { item in
                         dayCardLessonRow(
-                            for: atom,
+                            for: item.atom,
                             in: day,
                             timetable: timetable,
-                            status: statuses[index] ?? .none
+                            status: statuses[item.index] ?? .none
                         )
-                        if index < lessons.count - 1 {
+                        if item.index < items.count - 1 {
                             Divider()
                                 .padding(.leading, 16)
                         }
@@ -368,7 +464,7 @@ struct TimetableScreen: View {
             .background(Color(.secondarySystemGroupedBackground))
             .clipShape(.rect(cornerRadius: 26, style: .continuous))
 
-            if Self.isToday(day), !lessons.isEmpty, statuses.values.allSatisfy({ $0 == .past }) {
+            if TimetableLogic.isToday(day), !lessons.isEmpty, statuses.values.allSatisfy({ $0 == .past }) {
                 Text("Vyučování pro dnešek skončilo.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -432,39 +528,11 @@ struct TimetableScreen: View {
             .background(isActive ? Color.green.opacity(0.18) : Color.clear)
         }
     }
-    #endif
-
-    private func dayListBody(_ day: Day, timetable: TimetableResponse?, now: Date) -> some View {
-        let lessons = Self.lessons(in: day)
-        let statuses = Self.statuses(for: lessons, in: day, timetable: timetable, now: now)
-
-        return GroupedList {
-            Section {
-                if lessons.isEmpty {
-                    Text("Volno")
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(Array(lessons.enumerated()), id: \.offset) { index, atom in
-                    lessonLink(for: atom, in: day, timetable: timetable, status: statuses[index] ?? .none)
-                }
-            } header: {
-                dayHeader(day)
-            } footer: {
-                if Self.isToday(day), !lessons.isEmpty, statuses.values.allSatisfy({ $0 == .past }) {
-                    Text("Vyučování pro dnešek skončilo.")
-                }
-            }
-        }
-        .groupedList()
-        .listSectionSpacing(0)
-        .environment(\.defaultMinListRowHeight, 0)
-        .refreshable { await loadTimetable(offset: weekOffset) }
-    }
 
     private func goToToday() {
         withAnimation {
-            weekOffset = Self.todayWeekOffset
-            selectedWeekday = Self.todayWeekday
+            weekOffset = TimetableLogic.todayWeekOffset
+            selectedWeekday = TimetableLogic.todayWeekday
         }
     }
 
@@ -472,15 +540,16 @@ struct TimetableScreen: View {
         return ScrollViewReader { proxy in
             GroupedList {
                 ForEach(days) { day in
-                    let lessons = Self.lessons(in: day)
-                    let statuses = Self.statuses(for: lessons, in: day, timetable: timetable, now: now)
+                    let lessons = TimetableLogic.lessons(in: day)
+                    let statuses = TimetableLogic.statuses(for: lessons, in: day, timetable: timetable, now: now)
                     Section {
                         if lessons.isEmpty {
                             Text("Volno")
                                 .foregroundStyle(.secondary)
+                                .id("\(day.date)|empty")
                         }
-                        ForEach(Array(lessons.enumerated()), id: \.offset) { index, atom in
-                            lessonLink(for: atom, in: day, timetable: timetable, status: statuses[index] ?? .none)
+                        ForEach(TimetableLogic.lessonItems(from: lessons, in: day)) { item in
+                            lessonLink(for: item.atom, in: day, timetable: timetable, status: statuses[item.index] ?? .none)
                         }
                     } header: {
                         dayHeader(day)
@@ -491,22 +560,21 @@ struct TimetableScreen: View {
             .groupedList()
             .refreshable { await loadTimetable(offset: weekOffset) }
             .onAppear {
-                if let today = days.first(where: { Self.isToday($0) }) {
+                if let today = days.first(where: { TimetableLogic.isToday($0) }) {
                     proxy.scrollTo(today.id, anchor: .top)
                 }
             }
         }
     }
 
-
     private func changeWeek(by delta: Int) {
         let target = weekOffset + delta
-        guard Self.weekRange.contains(target) else { return }
+        guard TimetableLogic.weekRange.contains(target) else { return }
         withAnimation { weekOffset = target }
     }
 
     private func dayHeader(_ day: Day) -> some View {
-        let isToday = Self.isToday(day)
+        let isToday = TimetableLogic.isToday(day)
         let date = BakiDate.parse(day.date)
 
         return HStack(spacing: 6) {
@@ -514,7 +582,7 @@ struct TimetableScreen: View {
                 .font(.headline)
                 .foregroundStyle(.primary)
             if let date {
-                Text(Self.shortDateFormatter.string(from: date))
+                Text(TimetableLogic.shortDateFormatter.string(from: date))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -574,39 +642,9 @@ struct TimetableScreen: View {
         }
     }
 
-    static func lessons(in day: Day) -> [Atom] {
-        day.atoms.filter { $0.subjectId != nil || $0.change != nil }
-    }
-
-    static func statuses(for lessons: [Atom], in day: Day, timetable: TimetableResponse?, now: Date) -> [Int: LessonStatus] {
-        guard let date = BakiDate.parse(day.date), Calendar.current.isDateInToday(date) else { return [:] }
-
-        var result: [Int: LessonStatus] = [:]
-        var foundNext = false
-        for (index, atom) in lessons.enumerated() {
-            guard let hour = timetable?.hour(id: atom.hourId), let dates = hour.dates(on: date) else { continue }
-            if dates.end <= now {
-                result[index] = .past
-            } else if dates.start <= now && !atom.isCancelled {
-                let total = dates.end.timeIntervalSince(dates.start)
-                let progress = total > 0 ? now.timeIntervalSince(dates.start) / total : 0
-                let minutesLeft = Int(ceil(dates.end.timeIntervalSince(now) / 60))
-                result[index] = .active(progress: progress, minutesLeft: minutesLeft)
-            } else if !foundNext && !atom.isCancelled && dates.start > now {
-                foundNext = true
-                result[index] = .next(minutesUntil: Int(ceil(dates.start.timeIntervalSince(now) / 60)))
-            }
-        }
-        return result
-    }
-
-    static func isToday(_ day: Day) -> Bool {
-        BakiDate.parse(day.date).map(Calendar.current.isDateInToday) ?? false
-    }
-
     private func loadTimetable(offset: Int) async {
-        let updatesCache = offset == Self.todayWeekOffset
-        let date = offset == 0 ? nil : Self.weekInterval(for: offset)?.start
+        let updatesCache = offset == TimetableLogic.todayWeekOffset
+        let date = offset == 0 ? nil : TimetableLogic.weekInterval(for: offset)?.start
         let response = try? await BakiClient.shared.fetchTimetable(date: date, updatesCache: updatesCache)
 
         guard !Task.isCancelled else { return }
@@ -617,66 +655,11 @@ struct TimetableScreen: View {
         loadedWeeks.insert(offset)
     }
 
-    static var todayWeekday: Int {
-        let weekday = (Calendar.current.component(.weekday, from: Date()) + 5) % 7 + 1
-        return weekday >= 6 ? 1 : weekday
-    }
-
-    static var todayWeekOffset: Int {
-        let weekday = (Calendar.current.component(.weekday, from: Date()) + 5) % 7 + 1
-        return weekday >= 6 ? 1 : 0
-    }
-
-    static let calendar: Calendar = {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.firstWeekday = 2
-        return calendar
-    }()
-
-    static let shortDateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "cs_CZ")
-        formatter.dateFormat = "d. M."
-        return formatter
-    }()
-
-    static func weekInterval(for offset: Int) -> DateInterval? {
-        guard let shifted = calendar.date(byAdding: .weekOfYear, value: offset, to: Date()) else { return nil }
-        return calendar.dateInterval(of: .weekOfYear, for: shifted)
-    }
-
-    static func initialWeeks() -> [Int: TimetableResponse] {
-        guard let cached = CredentialStorage.cachedTimetable else { return [:] }
-        for offset in [0, 1] {
-            if let week = weekInterval(for: offset),
-               cached.days.contains(where: { BakiDate.parse($0.date).map(week.contains) == true }) {
-                return [offset: cached]
-            }
-        }
-        return [:]
-    }
-
-    static func weekTitle(for offset: Int) -> String {
-        switch offset {
-        case 0: return "Tento týden"
-        case 1: return "Příští týden"
-        case -1: return "Minulý týden"
-        case 2...4: return "Za \(offset) týdny"
-        case 5...: return "Za \(offset) týdnů"
-        default: return "Před \(-offset) týdny"
-        }
-    }
-
-    static func weekRangeText(for offset: Int) -> String? {
-        guard let start = weekInterval(for: offset)?.start,
-              let friday = calendar.date(byAdding: .day, value: 4, to: start) else { return nil }
-        return "\(shortDateFormatter.string(from: start)) – \(shortDateFormatter.string(from: friday))"
-    }
-
     private func dayName(for day: Day) -> String {
         BakiDate.weekdayName(dayOfWeek: day.dayOfWeek, date: BakiDate.parse(day.date))
     }
 }
+#endif
 
 struct LessonRow: View {
     let atom: Atom
@@ -767,6 +750,7 @@ struct LessonRow: View {
     }
 }
 
+#if os(iOS)
 struct TimetableSkeleton: View {
     var body: some View {
         GroupedList {
@@ -934,6 +918,44 @@ struct LessonDetailView: View {
     }
 }
 
+@ToolbarContentBuilder
+private func standardTimetableToolbar(
+    showsTodayButton: Bool,
+    weekOffset: Int,
+    mode: Binding<TimetableScreen.Mode>,
+    goToToday: @escaping () -> Void,
+    changeWeek: @escaping (Int) -> Void
+) -> some ToolbarContent {
+    if showsTodayButton {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button("Dnes") { goToToday() }
+        }
+        ToolbarSpacer(.fixed, placement: .topBarTrailing)
+    }
+    ToolbarItemGroup(placement: .topBarTrailing) {
+        Button("Předchozí týden", systemImage: "chevron.left") {
+            changeWeek(-1)
+        }
+        .disabled(weekOffset <= TimetableLogic.weekRange.lowerBound)
+        Button("Další týden", systemImage: "chevron.right") {
+            changeWeek(1)
+        }
+        .disabled(weekOffset >= TimetableLogic.weekRange.upperBound)
+    }
+    ToolbarSpacer(.fixed, placement: .topBarTrailing)
+    ToolbarItem(placement: .topBarTrailing) {
+        Menu {
+            Picker("Zobrazení", selection: mode) {
+                ForEach(TimetableScreen.Mode.allCases) { mode in
+                    Label(mode.rawValue, systemImage: mode.systemImage).tag(mode)
+                }
+            }
+        } label: {
+            Label("Zobrazení", systemImage: mode.wrappedValue.systemImage)
+        }
+    }
+}
+
 private struct TimetableToolbarModifier: ViewModifier {
     let showsTodayButton: Bool
     let weekOffset: Int
@@ -942,7 +964,6 @@ private struct TimetableToolbarModifier: ViewModifier {
     let changeWeek: (Int) -> Void
 
     func body(content: Content) -> some View {
-        #if os(iOS)
         if #available(iOS 27.1, *) {
             TimetableToolbar27_1(
                 showsTodayButton: showsTodayButton,
@@ -953,48 +974,19 @@ private struct TimetableToolbarModifier: ViewModifier {
                 content: content
             )
         } else {
-            legacyToolbar(content: content)
-        }
-        #else
-        legacyToolbar(content: content)
-        #endif
-    }
-
-    private func legacyToolbar(content: Content) -> some View {
-        content.toolbar {
-            if showsTodayButton {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Dnes") { goToToday() }
-                }
-                ToolbarSpacer(.fixed, placement: .topBarTrailing)
-            }
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button("Předchozí týden", systemImage: "chevron.left") {
-                    changeWeek(-1)
-                }
-                .disabled(weekOffset <= TimetableScreen.weekRange.lowerBound)
-                Button("Další týden", systemImage: "chevron.right") {
-                    changeWeek(1)
-                }
-                .disabled(weekOffset >= TimetableScreen.weekRange.upperBound)
-            }
-            ToolbarSpacer(.fixed, placement: .topBarTrailing)
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Picker("Zobrazení", selection: $mode) {
-                        ForEach(TimetableScreen.Mode.allCases) { mode in
-                            Label(mode.rawValue, systemImage: mode.systemImage).tag(mode)
-                        }
-                    }
-                } label: {
-                    Label("Zobrazení", systemImage: mode.systemImage)
-                }
+            content.toolbar {
+                standardTimetableToolbar(
+                    showsTodayButton: showsTodayButton,
+                    weekOffset: weekOffset,
+                    mode: $mode,
+                    goToToday: goToToday,
+                    changeWeek: changeWeek
+                )
             }
         }
     }
 }
 
-#if os(iOS)
 @available(iOS 27.1, *)
 private struct TimetableToolbar27_1<BaseContent: View>: View {
     let showsTodayButton: Bool
@@ -1021,11 +1013,11 @@ private struct TimetableToolbar27_1<BaseContent: View>: View {
                     Button("Předchozí týden", systemImage: "chevron.left") {
                         changeWeek(-1)
                     }
-                    .disabled(weekOffset <= TimetableScreen.weekRange.lowerBound)
+                    .disabled(weekOffset <= TimetableLogic.weekRange.lowerBound)
                     Button("Další týden", systemImage: "chevron.right") {
                         changeWeek(1)
                     }
-                    .disabled(weekOffset >= TimetableScreen.weekRange.upperBound)
+                    .disabled(weekOffset >= TimetableLogic.weekRange.upperBound)
                 }
                 .visibilityPriority(.high)
                 ToolbarItem(placement: .topBarTrailing) {
@@ -1043,39 +1035,17 @@ private struct TimetableToolbar27_1<BaseContent: View>: View {
             }
         } else {
             content.toolbar {
-                if showsTodayButton {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Dnes") { goToToday() }
-                    }
-                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
-                }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button("Předchozí týden", systemImage: "chevron.left") {
-                        changeWeek(-1)
-                    }
-                    .disabled(weekOffset <= TimetableScreen.weekRange.lowerBound)
-                    Button("Další týden", systemImage: "chevron.right") {
-                        changeWeek(1)
-                    }
-                    .disabled(weekOffset >= TimetableScreen.weekRange.upperBound)
-                }
-                ToolbarSpacer(.fixed, placement: .topBarTrailing)
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Picker("Zobrazení", selection: $mode) {
-                            ForEach(TimetableScreen.Mode.allCases) { mode in
-                                Label(mode.rawValue, systemImage: mode.systemImage).tag(mode)
-                            }
-                        }
-                    } label: {
-                        Label("Zobrazení", systemImage: mode.systemImage)
-                    }
-                }
+                standardTimetableToolbar(
+                    showsTodayButton: showsTodayButton,
+                    weekOffset: weekOffset,
+                    mode: $mode,
+                    goToToday: goToToday,
+                    changeWeek: changeWeek
+                )
             }
         }
     }
 }
-#endif
 
 /// Prevents all 5 day cards from re-evaluating their bodies when unrelated state
 /// (such as `selectedWeekday` or toolbar `showsTodayButton`) changes mid-swipe.
@@ -1099,3 +1069,4 @@ private struct EquatableDayPage<Content: View>: View, Equatable {
         content()
     }
 }
+#endif

@@ -170,6 +170,10 @@ final class BakiClient {
         CredentialStorage.baseURL = base
         CredentialStorage.bearer = accessToken
         CredentialStorage.refreshToken = refreshToken
+        storeTokenExpiry(from: json)
+    }
+
+    private func storeTokenExpiry(from json: [String: Any]) {
         if let expiresIn = json["expires_in"] as? TimeInterval, expiresIn > 0 {
             CredentialStorage.tokenExpiresAt = Date(timeIntervalSinceNow: expiresIn)
         } else if let expiresInInt = json["expires_in"] as? Int, expiresInInt > 0 {
@@ -246,11 +250,7 @@ final class BakiClient {
             if let newRefresh = json["refresh_token"] as? String, !newRefresh.isEmpty {
                 CredentialStorage.refreshToken = newRefresh
             }
-            if let expiresIn = json["expires_in"] as? TimeInterval, expiresIn > 0 {
-                CredentialStorage.tokenExpiresAt = Date(timeIntervalSinceNow: expiresIn)
-            } else if let expiresInInt = json["expires_in"] as? Int, expiresInInt > 0 {
-                CredentialStorage.tokenExpiresAt = Date(timeIntervalSinceNow: TimeInterval(expiresInInt))
-            }
+            storeTokenExpiry(from: json)
             return true
         } catch {
             return false
@@ -438,6 +438,30 @@ enum BakiDate {
         }
         let fallback = [1: "Pondělí", 2: "Úterý", 3: "Středa", 4: "Čtvrtek", 5: "Pátek", 6: "Sobota", 7: "Neděle"]
         return fallback[dayOfWeek] ?? ""
+    }
+
+    static func weekdayName(for date: Date) -> String {
+        czechWeekdayFormatter.string(from: date).capitalized
+    }
+}
+
+struct WatchErrorView: View {
+    let message: String
+    let retry: () -> Void
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.title3)
+                .foregroundStyle(.secondary)
+            Text(message)
+                .font(.footnote)
+                .multilineTextAlignment(.center)
+            Button("Zkusit znovu", action: retry)
+                .tint(.blue)
+        }
+        .padding()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

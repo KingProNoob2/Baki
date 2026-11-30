@@ -74,14 +74,7 @@ func NewWatcher(reg Registration, apns *APNs, dataDir string, devices func(id st
 }
 
 func (w *Watcher) save() {
-	data, err := json.Marshal(w.state)
-	if err != nil {
-		return
-	}
-	tmp := w.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err == nil {
-		_ = os.Rename(tmp, w.path)
-	}
+	writeJSONAtomic(w.path, w.state)
 }
 
 func (w *Watcher) Run(ctx context.Context, every time.Duration) {

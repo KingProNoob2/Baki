@@ -228,6 +228,14 @@ private func requestTimetable(_ url: URL, bearer: String) async -> WidgetFetchRe
     return .success(decoded)
 }
 
+private func saveTokenExpiry(from json: [String: Any]) {
+    if let expiresIn = json["expires_in"] as? TimeInterval, expiresIn > 0 {
+        sharedDefaults?.set(Date(timeIntervalSinceNow: expiresIn).timeIntervalSince1970, forKey: "tokenExpiresAt")
+    } else if let expiresInInt = json["expires_in"] as? Int, expiresInInt > 0 {
+        sharedDefaults?.set(Date(timeIntervalSinceNow: TimeInterval(expiresInInt)).timeIntervalSince1970, forKey: "tokenExpiresAt")
+    }
+}
+
 private func fetchTimetableResponse() async -> (response: TimetableResponse?, error: String?) {
     let baseURL = getCredential("baseURL")
     let refreshToken = getCredential("refreshToken")
@@ -282,11 +290,7 @@ private func fetchTimetableResponse() async -> (response: TimetableResponse?, er
             if let newRefresh = json["refresh_token"] as? String, !newRefresh.isEmpty {
                 saveCredential(newRefresh, key: "refreshToken")
             }
-            if let expiresIn = json["expires_in"] as? TimeInterval, expiresIn > 0 {
-                sharedDefaults?.set(Date(timeIntervalSinceNow: expiresIn).timeIntervalSince1970, forKey: "tokenExpiresAt")
-            } else if let expiresInInt = json["expires_in"] as? Int, expiresInInt > 0 {
-                sharedDefaults?.set(Date(timeIntervalSinceNow: TimeInterval(expiresInInt)).timeIntervalSince1970, forKey: "tokenExpiresAt")
-            }
+            saveTokenExpiry(from: json)
         }
     } catch {
         return cachedOr("Chyba sítě")

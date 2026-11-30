@@ -16,34 +16,12 @@ struct MacHomeworkView: View {
     @State private var mode: Mode = SavedMode.load("homework", default: .current)
     @State private var selection: String?
 
-    private var today: Date { Calendar.current.startOfDay(for: Date()) }
-
-    private var pending: [Homework] {
-        store.homeworks
-            .filter { !$0.isDone && !$0.isClosed }
-            .sorted { ($0.dueDate ?? .distantFuture) < ($1.dueDate ?? .distantFuture) }
-    }
-
-    private var overdue: [Homework] {
-        pending.filter { ($0.dueDate ?? .distantFuture) < today }
-    }
-
-    private var upcoming: [Homework] {
-        pending.filter { ($0.dueDate ?? .distantFuture) >= today }
-    }
-
-    private var finished: [Homework] {
-        store.homeworks
-            .filter { $0.isDone || $0.isClosed }
-            .sorted { ($0.dueDate ?? .distantPast) > ($1.dueDate ?? .distantPast) }
-    }
-
     private var subtitle: String {
-        switch pending.count {
+        switch store.pending.count {
         case 0: return "Vše hotovo"
         case 1: return "1 úkol k odevzdání"
-        case 2...4: return "\(pending.count) úkoly k odevzdání"
-        default: return "\(pending.count) úkolů k odevzdání"
+        case 2...4: return "\(store.pending.count) úkoly k odevzdání"
+        default: return "\(store.pending.count) úkolů k odevzdání"
         }
     }
 
@@ -94,7 +72,7 @@ struct MacHomeworkView: View {
 
     private var list: some View {
         List(selection: $selection) {
-            if mode == .current && pending.isEmpty {
+            if mode == .current && store.pending.isEmpty {
                 ContentUnavailableView(
                     "Vše hotovo",
                     systemImage: "checkmark.circle",
@@ -102,14 +80,14 @@ struct MacHomeworkView: View {
                 )
                 .listRowSeparator(.hidden)
             }
-            if !overdue.isEmpty {
-                Section("Po termínu") { rows(overdue) }
+            if !store.overdue.isEmpty {
+                Section("Po termínu") { rows(store.overdue) }
             }
-            if !upcoming.isEmpty {
-                Section("K odevzdání") { rows(upcoming) }
+            if !store.upcoming.isEmpty {
+                Section("K odevzdání") { rows(store.upcoming) }
             }
-            if mode == .all && !finished.isEmpty {
-                Section("Hotové") { rows(finished) }
+            if mode == .all && !store.finished.isEmpty {
+                Section("Hotové") { rows(store.finished) }
             }
         }
         .macList()
@@ -199,7 +177,7 @@ struct MacHomeworkDetail: View {
                     Text("Bez textu")
                         .foregroundStyle(.secondary)
                 } else {
-                    Text(HomeworkDetailView.linkified(text))
+                    Text(text.linkified())
                         .textSelection(.enabled)
                 }
             }

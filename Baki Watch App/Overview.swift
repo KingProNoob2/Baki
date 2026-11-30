@@ -23,8 +23,6 @@ struct NextLesson: Identifiable {
         guard let startDate, let endDate else { return false }
         return startDate <= now && now < endDate
     }
-
-    var isNow: Bool { isNow() }
 }
 
 struct CarouselPageIndicator: View {
@@ -148,8 +146,7 @@ struct OverviewTimetableCardView: View {
             } else if Calendar.current.isDateInTomorrow(start) {
                 return ("Zítra", .blue)
             } else {
-                let weekday = Calendar.current.component(.weekday, from: start)
-                return (BakiDate.weekdayName(dayOfWeek: weekday, date: start), .blue)
+                return (BakiDate.weekdayName(for: start), .blue)
             }
         }
         return ("Další", .orange)
@@ -527,6 +524,23 @@ struct HomeworksCarouselView: View {
     }
 }
 
+private struct CarouselIndicatorSkeleton: View {
+    var body: some View {
+        HStack(spacing: 3) {
+            Capsule()
+                .fill(Color.primary.opacity(0.25))
+                .frame(width: 10, height: 2)
+            ForEach(0..<2, id: \.self) { _ in
+                Capsule()
+                    .fill(Color.primary.opacity(0.12))
+                    .frame(width: 3, height: 2)
+            }
+        }
+        .padding(.top, 1)
+        .skeletonPulse()
+    }
+}
+
 struct MarksCarouselSkeleton: View {
     var body: some View {
         VStack(spacing: 4) {
@@ -558,18 +572,7 @@ struct MarksCarouselSkeleton: View {
             .clipShape(RoundedRectangle(cornerRadius: 10))
             .skeletonPulse()
 
-            HStack(spacing: 3) {
-                Capsule()
-                    .fill(Color.primary.opacity(0.25))
-                    .frame(width: 10, height: 2)
-                ForEach(0..<2, id: \.self) { _ in
-                    Capsule()
-                        .fill(Color.primary.opacity(0.12))
-                        .frame(width: 3, height: 2)
-                }
-            }
-            .padding(.top, 1)
-            .skeletonPulse()
+            CarouselIndicatorSkeleton()
         }
     }
 }
@@ -611,18 +614,7 @@ struct TimetableCarouselSkeleton: View {
             .clipShape(RoundedRectangle(cornerRadius: 10))
             .skeletonPulse()
 
-            HStack(spacing: 3) {
-                Capsule()
-                    .fill(Color.primary.opacity(0.25))
-                    .frame(width: 10, height: 2)
-                ForEach(0..<2, id: \.self) { _ in
-                    Capsule()
-                        .fill(Color.primary.opacity(0.12))
-                        .frame(width: 3, height: 2)
-                }
-            }
-            .padding(.top, 1)
-            .skeletonPulse()
+            CarouselIndicatorSkeleton()
         }
     }
 }
@@ -655,18 +647,7 @@ struct MessagesCarouselSkeleton: View {
             .clipShape(RoundedRectangle(cornerRadius: 10))
             .skeletonPulse()
 
-            HStack(spacing: 3) {
-                Capsule()
-                    .fill(Color.primary.opacity(0.25))
-                    .frame(width: 10, height: 2)
-                ForEach(0..<2, id: \.self) { _ in
-                    Capsule()
-                        .fill(Color.primary.opacity(0.12))
-                        .frame(width: 3, height: 2)
-                }
-            }
-            .padding(.top, 1)
-            .skeletonPulse()
+            CarouselIndicatorSkeleton()
         }
     }
 }
@@ -699,18 +680,7 @@ struct HomeworksCarouselSkeleton: View {
             .clipShape(RoundedRectangle(cornerRadius: 10))
             .skeletonPulse()
 
-            HStack(spacing: 3) {
-                Capsule()
-                    .fill(Color.primary.opacity(0.25))
-                    .frame(width: 10, height: 2)
-                ForEach(0..<2, id: \.self) { _ in
-                    Capsule()
-                        .fill(Color.primary.opacity(0.12))
-                        .frame(width: 3, height: 2)
-                }
-            }
-            .padding(.top, 1)
-            .skeletonPulse()
+            CarouselIndicatorSkeleton()
         }
     }
 }
@@ -823,8 +793,6 @@ struct Overview: View {
         let now = Date()
         let calendar = Calendar.current
 
-        let hoursById = Dictionary(timetable.hours.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-
         let sortedDays = timetable.days.compactMap { day -> (day: Day, date: Date)? in
             guard let d = BakiDate.parse(day.date) else { return nil }
             return (day, d)
@@ -835,7 +803,7 @@ struct Overview: View {
             var list: [NextLesson] = []
             for hourId in groupedAtoms.keys.sorted() {
                 guard let atoms = groupedAtoms[hourId],
-                      let hour = hoursById[hourId],
+                      let hour = timetable.hour(id: hourId),
                       let dates = hour.dates(on: dayDate) else {
                     continue
                 }

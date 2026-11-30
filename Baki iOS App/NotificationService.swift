@@ -1,11 +1,9 @@
-import Foundation
-import Observation
-import UserNotifications
-
 #if os(iOS)
 import BackgroundTasks
+import Foundation
+import Observation
 import UIKit
-#endif
+import UserNotifications
 
 enum NotificationRoute: String, Hashable, Sendable {
     case marks
@@ -33,60 +31,26 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     var authorizationStatus: UNAuthorizationStatus = .notDetermined
     var isChecking = false
     var marksEnabled: Bool {
-        didSet {
-            UserDefaults.standard.set(marksEnabled, forKey: NotificationPreferenceKey.marks)
-            scheduleBackgroundRefresh()
-            if marksEnabled {
-                Task { await seedCategoryIfNeeded(.marks) }
-            }
-        }
+        didSet { didUpdatePreference(marksEnabled, key: NotificationPreferenceKey.marks, category: .marks) }
     }
     var komensEnabled: Bool {
-        didSet {
-            UserDefaults.standard.set(komensEnabled, forKey: NotificationPreferenceKey.komens)
-            scheduleBackgroundRefresh()
-            if komensEnabled {
-                Task { await seedCategoryIfNeeded(.komens) }
-            }
-        }
+        didSet { didUpdatePreference(komensEnabled, key: NotificationPreferenceKey.komens, category: .komens) }
     }
     var noticeboardEnabled: Bool {
-        didSet {
-            UserDefaults.standard.set(noticeboardEnabled, forKey: NotificationPreferenceKey.noticeboard)
-            scheduleBackgroundRefresh()
-            if noticeboardEnabled {
-                Task { await seedCategoryIfNeeded(.noticeboard) }
-            }
-        }
+        didSet { didUpdatePreference(noticeboardEnabled, key: NotificationPreferenceKey.noticeboard, category: .noticeboard) }
     }
     var timetableEnabled: Bool {
-        didSet {
-            UserDefaults.standard.set(timetableEnabled, forKey: NotificationPreferenceKey.timetable)
-            scheduleBackgroundRefresh()
-            if timetableEnabled {
-                Task { await seedCategoryIfNeeded(.timetable) }
-            }
-        }
+        didSet { didUpdatePreference(timetableEnabled, key: NotificationPreferenceKey.timetable, category: .timetable) }
     }
     var lastCheckDate: Date?
 
-    #if os(iOS)
     private var foregroundPollingTask: Task<Void, Never>?
 
     var isBackgroundRefreshAvailable: Bool {
         UIApplication.shared.backgroundRefreshStatus == .available
     }
-    #endif
 
     private static let snapshotStorageKey = "notifications.snapshot.v1"
-
-    private static let dayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = .current
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
 
     private static let shortCzechDateFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -125,10 +89,8 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     func configure() {
         UNUserNotificationCenter.current().delegate = self
         Task { await refreshAuthorizationStatus() }
-        #if os(iOS)
         registerBackgroundTask()
         scheduleBackgroundRefresh()
-        #endif
     }
 
     func refreshAuthorizationStatus() async {
@@ -170,7 +132,6 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
 
     // MARK: - Background Task Scheduling
 
-    #if os(iOS)
     private var didRegisterBackgroundTask = false
 
     private func registerBackgroundTask() {
@@ -238,11 +199,6 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         let success = await workTask.value
         task.setTaskCompleted(success: success)
     }
-    #else
-    func scheduleBackgroundRefresh() {}
-    func startForegroundPolling() {}
-    func stopForegroundPolling() {}
-    #endif
 
     // MARK: - Session & Snapshot Lifecycle
 
@@ -253,22 +209,16 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
         UNUserNotificationCenter.current().setBadgeCount(0)
-        #if os(iOS)
         stopForegroundPolling()
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.refreshTaskIdentifier)
-        #endif
     }
 
     func updateBadgeCount(_ count: Int) {
-        #if os(iOS)
         UNUserNotificationCenter.current().setBadgeCount(max(0, count))
-        #endif
     }
 
     private func updateBadgeCountAsync(_ count: Int) async {
-        #if os(iOS)
         try? await UNUserNotificationCenter.current().setBadgeCount(max(0, count))
-        #endif
     }
 
     // MARK: - Foreground Recording (prevents duplicate alerts for items already viewed in-app)
@@ -311,7 +261,7 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
             guard let key = Self.normalizedDayKey(day.date), key >= todayKey else { continue }
             let daySnap = Self.makeDaySnapshot(day: day, in: response)
             days[key] = daySnap
-            for atom in daySnap.atoms where !atom.changeType.isEmpty || !atom.changeDescription.isEmpty || !atom.changeTypeName.isEmpty {
+            for atom in daySnap.atoms where atom.hasChange {
                 changeKeys.insert(Self.changeKey(dayKey: key, atom: atom))
             }
         }
@@ -325,6 +275,14 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
 
     private enum Category {
         case marks, komens, noticeboard, timetable
+    }
+
+    private func didUpdatePreference(_ enabled: Bool, key: String, category: Category) {
+        UserDefaults.standard.set(enabled, forKey: key)
+        scheduleBackgroundRefresh()
+        if enabled {
+            Task { await seedCategoryIfNeeded(category) }
+        }
     }
 
     func seedBaselineIfNeeded() async {
@@ -376,12 +334,7 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     /// Background refreshes are scheduled by iOS and can be spaced apart, so also check whenever
     /// the app comes to the foreground if the last check is older than a minute.
     func checkOnForegroundIfStale() async {
-        #if os(iOS)
-        let pushConnected = PushService.shared.isConnected
-        #else
-        let pushConnected = false
-        #endif
-        guard anyCategoryEnabled, isAuthorized, !pushConnected else { return }
+        guard anyCategoryEnabled, isAuthorized, !PushService.shared.isConnected else { return }
         if let lastCheckDate, Date().timeIntervalSince(lastCheckDate) < 60 { return }
         await checkForUpdates(notify: true)
     }
@@ -824,9 +777,7 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         content.sound = .default
         content.threadIdentifier = item.threadIdentifier
         content.userInfo = ["route": item.route.rawValue]
-        #if os(iOS)
         content.interruptionLevel = .active
-        #endif
 
         let request = UNNotificationRequest(identifier: item.identifier, content: content, trigger: nil)
         try? await UNUserNotificationCenter.current().add(request)
@@ -876,7 +827,7 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private static func dayKey(for date: Date) -> String {
-        dayFormatter.string(from: date)
+        BakiDate.dayFormatter.string(from: date)
     }
 
     private static func normalizedDayKey(_ raw: String) -> String? {
@@ -884,13 +835,13 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
             return String(prefix)
         }
         if let parsed = BakiDate.parse(raw) {
-            return dayFormatter.string(from: parsed)
+            return BakiDate.dayFormatter.string(from: parsed)
         }
         return nil
     }
 
     private static func formattedDayLabel(forDayKey key: String) -> String {
-        guard let date = dayFormatter.date(from: key) else { return key }
+        guard let date = BakiDate.dayFormatter.date(from: key) else { return key }
         return shortCzechDateFormatter.string(from: date).capitalized
     }
 
@@ -1049,3 +1000,4 @@ private struct TimetableAtomSnapshot: Codable, Hashable, Comparable {
         < (rhs.hourId, rhs.subjectId, rhs.teacherId, rhs.roomId, rhs.changeType, rhs.changeDescription)
     }
 }
+#endif
