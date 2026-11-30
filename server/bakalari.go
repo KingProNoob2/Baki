@@ -223,6 +223,7 @@ type Mark struct {
 	MarkText string `json:"MarkText"`
 	Caption  string `json:"Caption"`
 	Theme    string `json:"Theme"`
+	Weight   int    `json:"Weight"`
 }
 
 type MarksResponse struct {

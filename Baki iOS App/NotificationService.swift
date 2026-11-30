@@ -581,24 +581,30 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         var notifications: [PendingNotification] = []
         if newPairs.count <= 3 {
             for (subject, mark) in newPairs {
-                let subjectName = subject.name.isEmpty ? subject.displayName : subject.name
-                let title = "Nová známka · \(subjectName)"
-                var parts: [String] = []
-                if !mark.displayText.isEmpty {
-                    parts.append(mark.displayText)
-                }
-                if let caption = mark.caption?.trimmingCharacters(in: .whitespacesAndNewlines), !caption.isEmpty {
-                    parts.append(caption)
-                } else if let theme = mark.theme?.trimmingCharacters(in: .whitespacesAndNewlines), !theme.isEmpty {
-                    parts.append(theme)
-                }
-                var body = parts.joined(separator: " · ")
-                if let weight = mark.weight, weight > 0 {
-                    body += body.isEmpty ? "Váha \(weight)" : " (váha \(weight))"
-                }
-                if body.isEmpty {
-                    body = "Byla zapsána nová známka."
-                }
+                let subjectName = (subject.name.isEmpty ? subject.displayName : subject.name)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let markText = mark.displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let title: String = {
+                    switch (subjectName.isEmpty, markText.isEmpty) {
+                    case (false, false): return "\(subjectName): \(markText)"
+                    case (false, true): return subjectName
+                    case (true, false): return "Nová známka: \(markText)"
+                    case (true, true): return "Nová známka"
+                    }
+                }()
+
+                let detail = [mark.caption, mark.theme]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty } ?? ""
+                let weightText = (mark.weight ?? 0) > 0 ? "\(mark.weight ?? 0)" : nil
+                let body: String = {
+                    switch (detail.isEmpty, weightText) {
+                    case (false, let weight?): return "\(detail) (váha \(weight))"
+                    case (false, nil): return detail
+                    case (true, let weight?): return "Váha \(weight)"
+                    case (true, nil): return "Nová známka"
+                    }
+                }()
 
                 notifications.append(PendingNotification(
                     identifier: "baki.mark.\(mark.id)",
@@ -609,13 +615,13 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
                 ))
             }
         } else {
-            let previewItems = newPairs.prefix(4).map { pair in
+            let previewItems = newPairs.prefix(3).map { pair in
                 "\(pair.subject.displayName): \(pair.mark.displayText)"
             }
             let remaining = newPairs.count - previewItems.count
             var body = previewItems.joined(separator: ", ")
             if remaining > 0 {
-                body += " a \(remaining) další"
+                body += " (+\(remaining))"
             }
             notifications.append(PendingNotification(
                 identifier: "baki.marks.batch.\(Int(Date().timeIntervalSince1970))",
@@ -643,31 +649,42 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         var notifications: [PendingNotification] = []
         if newMessages.count <= 3 {
             for message in newMessages {
-                let sender = message.sender?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    ?? message.relevantName?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    ?? ""
-                let title = sender.isEmpty ? "Nová zpráva Komens" : "Komens · \(sender)"
-                let subtitle = message.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let sender = [message.sender?.name, message.relevantName]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty } ?? ""
+                let title = sender.isEmpty ? "Komens" : sender
+                let subject = message.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let preview = Self.previewText(fromHTML: message.text)
-                let body = preview.isEmpty ? (subtitle.isEmpty ? "Máte novou zprávu v Komens." : subtitle) : preview
+                let subtitle = (!subject.isEmpty && !preview.isEmpty) ? subject : nil
+                let body = !preview.isEmpty ? preview : (!subject.isEmpty ? subject : "Nová zpráva")
 
                 notifications.append(PendingNotification(
                     identifier: "baki.komens.\(message.id)",
                     title: title,
-                    subtitle: preview.isEmpty ? nil : (subtitle.isEmpty ? nil : subtitle),
+                    subtitle: subtitle,
                     body: body,
                     threadIdentifier: "komens",
                     route: .komens
                 ))
             }
         } else {
-            let senders = Array(Set(newMessages.compactMap { $0.sender?.name ?? $0.relevantName })).prefix(3)
-            let body = senders.isEmpty
-                ? "Máte \(newMessages.count) nových zpráv v Komens."
-                : "Od: \(senders.joined(separator: ", "))"
+            var seenSenders = Set<String>()
+            var uniqueSenders: [String] = []
+            for message in newMessages {
+                let sender = [message.sender?.name, message.relevantName]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty } ?? ""
+                if !sender.isEmpty && seenSenders.insert(sender).inserted {
+                    uniqueSenders.append(sender)
+                    if uniqueSenders.count == 3 { break }
+                }
+            }
+            let body = uniqueSenders.isEmpty
+                ? "Máte nové zprávy v Komens."
+                : uniqueSenders.joined(separator: ", ")
             notifications.append(PendingNotification(
                 identifier: "baki.komens.batch.\(Int(Date().timeIntervalSince1970))",
-                title: "Nové zprávy Komens (\(newMessages.count))",
+                title: "Nové zprávy (\(newMessages.count))",
                 body: body,
                 threadIdentifier: "komens",
                 route: .komens
@@ -691,18 +708,23 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         var notifications: [PendingNotification] = []
         if newMessages.count <= 3 {
             for message in newMessages {
-                let sender = message.sender?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    ?? message.relevantName?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    ?? ""
-                let title = sender.isEmpty ? "Nový příspěvek na nástěnce" : "Nástěnka · \(sender)"
-                let subtitle = message.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let sender = [message.sender?.name, message.relevantName]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty } ?? ""
+                let subject = message.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let preview = Self.previewText(fromHTML: message.text)
-                let body = preview.isEmpty ? (subtitle.isEmpty ? "Na nástěnce přibyla nová zpráva." : subtitle) : preview
+                let subtitle: String? = {
+                    if !subject.isEmpty && !preview.isEmpty { return subject }
+                    if !sender.isEmpty && (!preview.isEmpty || !subject.isEmpty) { return sender }
+                    return nil
+                }()
+                let body = !preview.isEmpty ? preview
+                    : (!subject.isEmpty ? subject : (!sender.isEmpty ? sender : "Nový příspěvek"))
 
                 notifications.append(PendingNotification(
                     identifier: "baki.noticeboard.\(message.id)",
-                    title: title,
-                    subtitle: preview.isEmpty ? nil : (subtitle.isEmpty ? nil : subtitle),
+                    title: "Nástěnka",
+                    subtitle: subtitle,
                     body: body,
                     threadIdentifier: "noticeboard",
                     route: .noticeboard
@@ -711,8 +733,8 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         } else {
             notifications.append(PendingNotification(
                 identifier: "baki.noticeboard.batch.\(Int(Date().timeIntervalSince1970))",
-                title: "Nástěnka (\(newMessages.count) nových)",
-                body: "Na nástěnce přibyly nové příspěvky.",
+                title: "Nástěnka (\(newMessages.count))",
+                body: "Přibyly nové příspěvky.",
                 threadIdentifier: "noticeboard",
                 route: .noticeboard
             ))
@@ -789,7 +811,8 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
                 let dateLabel = Self.formattedDayLabel(forDayKey: item.dayKey)
                 notifications.append(PendingNotification(
                     identifier: "baki.timetable.\(item.dayKey).\(Int(Date().timeIntervalSince1970))",
-                    title: "Změna v rozvrhu · \(dateLabel)",
+                    title: "Změna rozvrhu",
+                    subtitle: dateLabel,
                     body: item.summary,
                     threadIdentifier: "timetable",
                     route: .timetable
@@ -797,10 +820,15 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
             }
         } else {
             let labels = changedNotifications.prefix(3).map { Self.formattedDayLabel(forDayKey: $0.dayKey) }
+            let remaining = changedNotifications.count - labels.count
+            var body = labels.joined(separator: ", ")
+            if remaining > 0 {
+                body += " (+\(remaining))"
+            }
             notifications.append(PendingNotification(
                 identifier: "baki.timetable.batch.\(Int(Date().timeIntervalSince1970))",
-                title: "Změny v rozvrhu (\(changedNotifications.count) dnů)",
-                body: "Aktualizovány dny: \(labels.joined(separator: ", "))",
+                title: "Změny rozvrhu",
+                body: body,
                 threadIdentifier: "timetable",
                 route: .timetable
             ))
@@ -877,8 +905,8 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
             .components(separatedBy: .whitespacesAndNewlines)
             .filter { !$0.isEmpty }
             .joined(separator: " ")
-        guard cleaned.count > 160 else { return cleaned }
-        let idx = cleaned.index(cleaned.startIndex, offsetBy: 157)
+        guard cleaned.count > 140 else { return cleaned }
+        let idx = cleaned.index(cleaned.startIndex, offsetBy: 137)
         return String(cleaned[..<idx]) + "…"
     }
 
@@ -898,6 +926,8 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
 
     private static func formattedDayLabel(forDayKey key: String) -> String {
         guard let date = BakiDate.dayFormatter.date(from: key) else { return key }
+        if Calendar.current.isDateInToday(date) { return "Dnes" }
+        if Calendar.current.isDateInTomorrow(date) { return "Zítra" }
         return shortCzechDateFormatter.string(from: date).capitalized
     }
 
@@ -944,15 +974,19 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private static func describeChangedAtoms(_ atoms: [TimetableAtomSnapshot]) -> String {
-        let parts = atoms.prefix(3).map { atom -> String in
-            let desc = !atom.changeDescription.isEmpty ? atom.changeDescription
-                : (!atom.changeTypeName.isEmpty ? atom.changeTypeName : atom.changeType)
-            let subjectPart = atom.subjectName.isEmpty ? "" : " (\(atom.subjectName))"
-            return "\(atom.hourCaption). hod\(subjectPart): \(desc)"
+        let lines = atoms.prefix(3).map { atom -> String in
+            let prefix = atom.hourCaption.isEmpty ? "" : "\(atom.hourCaption). hod. "
+            let desc = [!atom.changeDescription.isEmpty ? atom.changeDescription : nil,
+                        !atom.changeTypeName.isEmpty ? atom.changeTypeName : nil,
+                        !atom.changeType.isEmpty ? atom.changeType : nil]
+                .compactMap { $0 }
+                .first ?? ""
+            let detail = [atom.subjectName, desc].filter { !$0.isEmpty }.joined(separator: " – ")
+            return "\(prefix)\(detail.isEmpty ? "Změna" : detail)"
         }
-        var result = parts.joined(separator: " · ")
+        var result = lines.joined(separator: "\n")
         if atoms.count > 3 {
-            result += " (+\(atoms.count - 3) další)"
+            result += "\n+\(atoms.count - 3) další"
         }
         return result
     }
@@ -963,7 +997,7 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
                 return new.dayDescription
             }
             if new.dayType != "WorkDay", !new.dayType.isEmpty {
-                return "Změna typu dne (\(new.dayType))"
+                return "Změna dne (\(new.dayType))"
             }
         }
 
@@ -975,14 +1009,15 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
 
         let addedOrModified = new.atoms.filter { !oldSet.contains($0) }
         if !addedOrModified.isEmpty {
-            let parts = addedOrModified.prefix(3).map { atom -> String in
-                let subject = atom.subjectName.isEmpty ? "hodina" : atom.subjectName
+            let lines = addedOrModified.prefix(3).map { atom -> String in
+                let prefix = atom.hourCaption.isEmpty ? "" : "\(atom.hourCaption). hod. "
+                let subject = atom.subjectName.isEmpty ? "Hodina" : atom.subjectName
                 let room = atom.roomName.isEmpty ? "" : " (\(atom.roomName))"
-                return "\(atom.hourCaption). hod: \(subject)\(room)"
+                return "\(prefix)\(subject)\(room)"
             }
-            var result = parts.joined(separator: " · ")
+            var result = lines.joined(separator: "\n")
             if addedOrModified.count > 3 {
-                result += " (+\(addedOrModified.count - 3) další)"
+                result += "\n+\(addedOrModified.count - 3) další"
             }
             return result
         }
@@ -990,14 +1025,19 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         let newSet = Set(new.atoms)
         let removed = old.atoms.filter { !newSet.contains($0) }
         if !removed.isEmpty {
-            let parts = removed.prefix(3).map { atom -> String in
-                let subject = atom.subjectName.isEmpty ? "" : " (\(atom.subjectName))"
-                return "\(atom.hourCaption). hod\(subject) odebrána"
+            let lines = removed.prefix(3).map { atom -> String in
+                let prefix = atom.hourCaption.isEmpty ? "" : "\(atom.hourCaption). hod. "
+                let detail = atom.subjectName.isEmpty ? "odebráno" : "\(atom.subjectName) – odebráno"
+                return "\(prefix)\(detail)"
             }
-            return parts.joined(separator: " · ")
+            var result = lines.joined(separator: "\n")
+            if removed.count > 3 {
+                result += "\n+\(removed.count - 3) další"
+            }
+            return result
         }
 
-        return "Rozvrh pro tento den byl aktualizován."
+        return "Rozvrh byl aktualizován."
     }
 }
 

@@ -107,6 +107,7 @@ struct TimetableScreen: View {
     fileprivate enum Mode: String, CaseIterable, Identifiable {
         case day = "Den"
         case week = "Týden"
+        case calendar = "Kalendář"
 
         var id: Self { self }
 
@@ -114,6 +115,7 @@ struct TimetableScreen: View {
             switch self {
             case .day: return "calendar.day.timeline.left"
             case .week: return "calendar"
+            case .calendar: return "calendar.badge.clock"
             }
         }
     }
@@ -127,6 +129,9 @@ struct TimetableScreen: View {
     @State private var selectedWeekday = TimetableLogic.todayWeekday
     @State private var dayScrollPosition = ScrollPosition(id: TimetableLogic.todayWeekday)
     @State private var dayHeights: [Int: CGFloat] = [:]
+    @State private var calendarScrollPosition = ScrollPosition(id: TimetableLogic.todayWeekday)
+    @State private var calendarHeights: [Int: CGFloat] = [:]
+    @State private var calendarViewportHeight: CGFloat = 0
     @State private var scrollContainerSize: CGSize = .zero
     @State private var expandedViewportHeight: CGFloat = 0
     @State private var weeks: [Int: TimetableResponse] = TimetableLogic.initialWeeks()
@@ -169,9 +174,9 @@ struct TimetableScreen: View {
         weekOffset == TimetableLogic.todayWeekOffset && (mode == .week || selectedWeekday == TimetableLogic.todayWeekday)
     }
 
-    /// The day shown in day mode, nil in week mode or before the week has loaded.
+    /// The day shown in day/calendar mode, nil in week mode or before the week has loaded.
     private var selectedDay: Day? {
-        guard mode == .day, let days = weeks[weekOffset]?.days, !days.isEmpty else { return nil }
+        guard mode != .week, let days = weeks[weekOffset]?.days, !days.isEmpty else { return nil }
         return days.first { $0.dayOfWeek == selectedWeekday } ?? days[0]
     }
 
@@ -331,6 +336,8 @@ struct TimetableScreen: View {
                 dayList(days: days, timetable: timetable, now: now)
             case .week:
                 weekList(days: days, timetable: timetable, now: now)
+            case .calendar:
+                calendarView(days: days, timetable: timetable, now: now)
             }
         }
     }
@@ -658,6 +665,161 @@ struct TimetableScreen: View {
         }
     }
 
+    private func calendarView(days: [Day], timetable: TimetableResponse?, now: Date) -> some View {
+        let activeWeekday = days.contains { $0.dayOfWeek == selectedWeekday } ? selectedWeekday : days[0].dayOfWeek
+        let currentWeekOffset = weekOffset
+        let version = weekVersions[weekOffset] ?? 0
+        let minuteBucket = Int(now.timeIntervalSinceReferenceDate / 60)
+        let minVisibleHeight: CGFloat? = calendarViewportHeight > 74 ? calendarViewportHeight - 74 : nil
+        let measuredHeight = calendarHeights[activeWeekday]
+        let pagerHeight: CGFloat? = {
+            switch (measuredHeight, minVisibleHeight) {
+            case let (measured?, minHeight?):
+                return max(measured, minHeight)
+            case let (measured?, nil):
+                return measured
+            case let (nil, minHeight?):
+                return minHeight
+            case (nil, nil):
+                return nil
+            }
+        }()
+
+        return ScrollView(.vertical) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 0) {
+                    ForEach(days, id: \.dayOfWeek) { day in
+                        let resolved = usesDuoSplit ? resolvedSelectedLesson : nil
+                        EquatableDayPage(
+                            dayID: day.id,
+                            weekOffset: weekOffset,
+                            version: version,
+                            minuteBucket: minuteBucket,
+                            usesDuoSplit: usesDuoSplit,
+                            selectedLessonID: resolved?.day.id == day.id ? resolved?.atom.id : nil
+                        ) {
+                            calendarDayColumn(day, timetable: timetable, now: now)
+                        }
+                        .equatable()
+                        .fixedSize(horizontal: false, vertical: true)
+                        .onGeometryChange(for: DayPageGeometry.self) { [currentWeekOffset] proxy in
+                            DayPageGeometry(
+                                weekOffset: currentWeekOffset,
+                                height: proxy.size.width > 100 ? proxy.size.height : 0
+                            )
+                        } action: { geo in
+                            if geo.weekOffset == weekOffset, geo.height > 0,
+                               abs((calendarHeights[day.dayOfWeek] ?? 0) - geo.height) > 0.5 {
+                                calendarHeights[day.dayOfWeek] = geo.height
+                            }
+                        }
+                        .containerRelativeFrame(.horizontal)
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.viewAligned(limitBehavior: .always))
+            .scrollPosition($calendarScrollPosition)
+            .frame(height: pagerHeight, alignment: .top)
+            .duoClipHorizontalPager()
+            .padding(.top, 8)
+            .padding(.bottom, 64)
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.height
+        } action: { newHeight in
+            guard newHeight > 0 else { return }
+            if calendarViewportHeight == 0 || newHeight < calendarViewportHeight - 0.5 || abs(newHeight - calendarViewportHeight) > 120 {
+                calendarViewportHeight = newHeight
+            }
+        }
+        .refreshable { await loadTimetable(offset: weekOffset) }
+        .onAppear {
+            calendarScrollPosition.scrollTo(id: activeWeekday)
+        }
+        .onChange(of: calendarScrollPosition.viewID(type: Int.self)) { _, newValue in
+            if let newValue, newValue != selectedWeekday {
+                selectedWeekday = newValue
+            }
+        }
+        .onChange(of: selectedWeekday) { _, newValue in
+            let target = days.contains { $0.dayOfWeek == newValue } ? newValue : days[0].dayOfWeek
+            if calendarScrollPosition.viewID(type: Int.self) != target {
+                withAnimation {
+                    calendarScrollPosition.scrollTo(id: target)
+                }
+            }
+        }
+        .onChange(of: weekOffset) { _, newOffset in
+            let nextDays = weeks[newOffset]?.days ?? days
+            let target = nextDays.contains { $0.dayOfWeek == selectedWeekday }
+                ? selectedWeekday
+                : (nextDays.first?.dayOfWeek ?? selectedWeekday)
+            calendarScrollPosition.scrollTo(id: target)
+        }
+    }
+
+    private func calendarDayColumn(_ day: Day, timetable: TimetableResponse?, now: Date) -> some View {
+        let isToday = TimetableLogic.isToday(day)
+        let parsedDate = BakiDate.parse(day.date)
+        let resolvedSelection = usesDuoSplit ? resolvedSelectedLesson : nil
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(dayName(for: day).uppercased())
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(isToday ? .orange : .blue)
+                if let parsedDate {
+                    Text(TimetableLogic.shortDateFormatter.string(from: parsedDate))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                if isToday {
+                    Text("Dnes")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.16), in: Capsule())
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+
+            TimetableCalendarDayView(
+                day: day,
+                timetable: timetable,
+                now: now,
+                selectedAtomID: resolvedSelection?.day.id == day.id ? resolvedSelection?.atom.id : nil
+            ) { event, blockView in
+                if usesDuoSplit {
+                    Button {
+                        selectedLesson = SelectedLesson(day: day, atom: event.atom, timetable: timetable)
+                    } label: {
+                        blockView
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    NavigationLink {
+                        LessonDetailView(
+                            atom: event.atom,
+                            day: day,
+                            subject: timetable?.subject(id: event.atom.subjectId),
+                            teacher: timetable?.teacher(id: event.atom.teacherId),
+                            room: timetable?.room(id: event.atom.roomId),
+                            hour: timetable?.hour(id: event.atom.hourId)
+                        )
+                    } label: {
+                        blockView
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.leading, 6)
+            .padding(.trailing, 12)
+        }
+    }
+
     private func loadTimetable(offset: Int) async {
         let updatesCache = offset == TimetableLogic.todayWeekOffset
         let date = offset == 0 ? nil : TimetableLogic.weekInterval(for: offset)?.start
@@ -773,6 +935,505 @@ struct LessonRow: View {
     private var timeRange: String? {
         guard let hour, !hour.beginTime.isEmpty, !hour.endTime.isEmpty else { return nil }
         return "\(hour.beginTime) – \(hour.endTime)"
+    }
+}
+
+struct TimetableCalendarEvent: Identifiable {
+    let id: String
+    let index: Int
+    let atom: Atom
+    let hour: Hour
+    let startMinutes: Int
+    let endMinutes: Int
+    let column: Int
+    let columnCount: Int
+}
+
+enum TimetableCalendarLayout {
+    static let minHourHeight: CGFloat = 44
+    static let maxHourHeight: CGFloat = 168
+    static let defaultHourHeight: Double = 88
+
+    static func clampedHourHeight(_ value: CGFloat) -> CGFloat {
+        min(maxHourHeight, max(minHourHeight, value))
+    }
+
+    private static let subjectPalette: [Color] = [
+        .blue, .teal, .indigo, .purple, .mint, .cyan, .green, .brown
+    ]
+
+    static func events(for day: Day, timetable: TimetableResponse?) -> [TimetableCalendarEvent] {
+        struct RawItem {
+            let index: Int
+            let atom: Atom
+            let hour: Hour
+            let start: Int
+            let end: Int
+        }
+
+        let raw: [RawItem] = TimetableLogic.lessons(in: day).enumerated().compactMap { index, atom in
+            guard let hour = timetable?.hour(id: atom.hourId),
+                  let range = hour.minuteRange else { return nil }
+            return RawItem(index: index, atom: atom, hour: hour, start: range.start, end: range.end)
+        }
+        .sorted {
+            if $0.start != $1.start { return $0.start < $1.start }
+            if $0.end != $1.end { return $0.end < $1.end }
+            return $0.index < $1.index
+        }
+
+        var result: [TimetableCalendarEvent] = []
+        var cluster: [RawItem] = []
+        var clusterMaxEnd = -1
+
+        func flushCluster() {
+            guard !cluster.isEmpty else { return }
+            var columnEndTimes: [Int] = []
+            var assigned: [(item: RawItem, column: Int)] = []
+            for item in cluster {
+                if let col = columnEndTimes.firstIndex(where: { $0 <= item.start }) {
+                    columnEndTimes[col] = item.end
+                    assigned.append((item, col))
+                } else {
+                    let col = columnEndTimes.count
+                    columnEndTimes.append(item.end)
+                    assigned.append((item, col))
+                }
+            }
+            let totalColumns = max(1, columnEndTimes.count)
+            for entry in assigned {
+                result.append(TimetableCalendarEvent(
+                    id: TimetableLogic.lessonRowID(day: day, index: entry.item.index),
+                    index: entry.item.index,
+                    atom: entry.item.atom,
+                    hour: entry.item.hour,
+                    startMinutes: entry.item.start,
+                    endMinutes: entry.item.end,
+                    column: entry.column,
+                    columnCount: totalColumns
+                ))
+            }
+            cluster.removeAll(keepingCapacity: true)
+            clusterMaxEnd = -1
+        }
+
+        for item in raw {
+            if !cluster.isEmpty && item.start >= clusterMaxEnd {
+                flushCluster()
+            }
+            cluster.append(item)
+            clusterMaxEnd = max(clusterMaxEnd, item.end)
+        }
+        flushCluster()
+        return result
+    }
+
+    struct Bounds {
+        let startMinutes: Int
+        let endMinutes: Int
+
+        var hourMarks: [Int] {
+            (0...24).filter { hour in
+                let minute = hour * 60
+                return minute >= startMinutes && minute <= endMinutes
+            }
+        }
+
+        var halfHourMarks: [Int] {
+            (0..<24).filter { hour in
+                let minute = hour * 60 + 30
+                return minute >= startMinutes && minute <= endMinutes
+            }
+        }
+    }
+
+    static func bounds(for events: [TimetableCalendarEvent]) -> Bounds {
+        guard let earliest = events.map(\.startMinutes).min(),
+              let latest = events.map(\.endMinutes).max() else {
+            return Bounds(startMinutes: 7 * 60, endMinutes: 16 * 60)
+        }
+        return Bounds(startMinutes: earliest, endMinutes: max(latest, earliest + 15))
+    }
+
+    static func tint(for atom: Atom, subject: Subject?, status: LessonStatus) -> Color {
+        if atom.isCancelled { return .gray }
+        if atom.change != nil { return .orange }
+        if case .active = status { return .green }
+        let key = subject?.id.isEmpty == false
+            ? (subject?.id ?? "")
+            : (subject?.abbrev.isEmpty == false ? (subject?.abbrev ?? "") : atom.id)
+        let hash = key.utf8.reduce(UInt(5381)) { ($0 &* 33) ^ UInt($1) }
+        return subjectPalette[Int(hash % UInt(subjectPalette.count))]
+    }
+}
+
+struct TimetableCalendarBlockView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    let event: TimetableCalendarEvent
+    let subject: Subject?
+    let teacher: Teacher?
+    let room: Room?
+    let status: LessonStatus
+    let tint: Color
+    let blockHeight: CGFloat
+    let isSelected: Bool
+
+    private var isActive: Bool {
+        if case .active = status { return true }
+        return false
+    }
+
+    private var titleText: String {
+        let abbrev = subject?.abbrev.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let name = subject?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if blockHeight < 52 {
+            if !abbrev.isEmpty { return abbrev }
+            if !name.isEmpty { return name }
+        } else {
+            if !name.isEmpty { return name }
+            if !abbrev.isEmpty { return abbrev }
+        }
+        return event.atom.isCancelled ? "Odpadá" : "Hodina"
+    }
+
+    private var timeLine: String {
+        "\(event.hour.beginTime) – \(event.hour.endTime)"
+    }
+
+    private var opaqueCanvasColor: Color {
+        #if os(iOS)
+        Color(.systemBackground)
+        #else
+        Color(nsColor: .windowBackgroundColor)
+        #endif
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Rectangle()
+                .fill(tint)
+                .frame(width: 3.5)
+
+            if blockHeight < 40 {
+                HStack(spacing: 6) {
+                    Text(titleText)
+                        .font(.caption.weight(.semibold))
+                        .strikethrough(event.atom.isCancelled)
+                        .foregroundStyle(event.atom.isCancelled ? .secondary : .primary)
+                        .lineLimit(1)
+                    if let roomName = room?.displayName, !roomName.isEmpty {
+                        Text(roomName)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Text(event.hour.beginTime)
+                        .font(.caption2.weight(.medium).monospacedDigit())
+                        .foregroundStyle(tint)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 7)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text(timeLine)
+                            .font(.caption2.weight(.medium).monospacedDigit())
+                            .foregroundStyle(tint)
+                            .lineLimit(1)
+                        if let roomName = room?.displayName, !roomName.isEmpty {
+                            Text("· \(roomName)")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 2)
+                        if !event.hour.caption.isEmpty {
+                            Text("\(event.hour.caption).")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Text(titleText)
+                        .font(.subheadline.weight(.semibold))
+                        .strikethrough(event.atom.isCancelled)
+                        .foregroundStyle(event.atom.isCancelled ? .secondary : .primary)
+                        .lineLimit(blockHeight >= 70 ? 2 : 1)
+
+                    if blockHeight >= 86 {
+                        if let change = event.atom.change, !change.displayDescription.isEmpty {
+                            Text(change.displayDescription)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .lineLimit(1)
+                        }
+                        if let teacherName = teacher?.displayName, !teacherName.isEmpty {
+                            Text(teacherName)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        if blockHeight >= 96,
+                           let theme = event.atom.theme?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !theme.isEmpty {
+                            Text(theme)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                    } else if blockHeight >= 58 {
+                        if let change = event.atom.change, !change.displayDescription.isEmpty {
+                            Text(change.displayDescription)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .lineLimit(1)
+                        } else if let teacherName = teacher?.displayName, !teacherName.isEmpty {
+                            Text(teacherName)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, blockHeight < 48 ? 3 : 5)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+        }
+        .opacity(status == .past && !isSelected ? 0.65 : 1)
+        .background {
+            ZStack {
+                opaqueCanvasColor
+                tint.opacity(
+                    (colorScheme == .dark ? (isSelected ? 0.34 : 0.24) : (isSelected ? 0.26 : 0.16))
+                    * (status == .past && !isSelected ? 0.65 : 1)
+                )
+            }
+        }
+        .clipShape(.rect(cornerRadius: 6, style: .continuous))
+        .overlay {
+            if isSelected || isActive {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(isSelected ? Color.accentColor : tint, lineWidth: 1.5)
+            }
+        }
+        .contentShape(.rect(cornerRadius: 6, style: .continuous))
+    }
+}
+
+struct TimetableCalendarDayView<BlockWrapper: View>: View {
+    let day: Day
+    let timetable: TimetableResponse?
+    let now: Date
+    var selectedAtomID: String? = nil
+    @ViewBuilder let blockWrapper: (TimetableCalendarEvent, TimetableCalendarBlockView) -> BlockWrapper
+
+    @AppStorage("timetable.calendarHourHeight") private var storedHourHeight: Double = TimetableCalendarLayout.defaultHourHeight
+    @State private var pinchStartHourHeight: CGFloat?
+    @State private var liveHourHeight: CGFloat?
+    @State private var suppressBlockTaps = false
+    @State private var tapCooldownTask: Task<Void, Never>?
+
+    private let gutterWidth: CGFloat = 36
+    private let verticalInset: CGFloat = 8
+
+    private var hourHeight: CGFloat {
+        TimetableCalendarLayout.clampedHourHeight(liveHourHeight ?? CGFloat(storedHourHeight))
+    }
+
+    private var magnifyGesture: some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                tapCooldownTask?.cancel()
+                tapCooldownTask = nil
+                if !suppressBlockTaps {
+                    suppressBlockTaps = true
+                }
+                let base = pinchStartHourHeight ?? hourHeight
+                if pinchStartHourHeight == nil {
+                    pinchStartHourHeight = base
+                }
+                liveHourHeight = TimetableCalendarLayout.clampedHourHeight(base * value.magnification)
+            }
+            .onEnded { _ in
+                storedHourHeight = Double(TimetableCalendarLayout.clampedHourHeight(liveHourHeight ?? hourHeight))
+                liveHourHeight = nil
+                pinchStartHourHeight = nil
+                tapCooldownTask?.cancel()
+                tapCooldownTask = Task {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard !Task.isCancelled else { return }
+                    suppressBlockTaps = false
+                }
+            }
+    }
+
+    var body: some View {
+        let lessons = TimetableLogic.lessons(in: day)
+        let statuses = TimetableLogic.statuses(for: lessons, in: day, timetable: timetable, now: now)
+        let events = TimetableCalendarLayout.events(for: day, timetable: timetable)
+
+        if events.isEmpty {
+            Text("Volno")
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+                .background(Color.secondary.opacity(0.12), in: .rect(cornerRadius: 16, style: .continuous))
+        } else {
+            let bounds = TimetableCalendarLayout.bounds(for: events)
+            let startMinutes = bounds.startMinutes
+            let endMinutes = bounds.endMinutes
+            let timelineHeight = CGFloat(endMinutes - startMinutes) / 60 * hourHeight
+            let hourMarks = bounds.hourMarks
+            let halfHourMarks = bounds.halfHourMarks
+            let yForMinute: (Int) -> CGFloat = { minute in
+                CGFloat(minute - startMinutes) / 60 * hourHeight
+            }
+
+            let nowComponents = Calendar.current.dateComponents([.hour, .minute], from: now)
+            let nowMinutes = (nowComponents.hour ?? 0) * 60 + (nowComponents.minute ?? 0)
+            let showNowLine = TimetableLogic.isToday(day) && nowMinutes >= startMinutes && nowMinutes <= endMinutes
+            let nowY = yForMinute(nowMinutes)
+            let nowText = String(format: "%d:%02d", nowComponents.hour ?? 0, nowComponents.minute ?? 0)
+            let showHalfHours = hourHeight >= 136
+
+            HStack(alignment: .top, spacing: 5) {
+                ZStack(alignment: .topTrailing) {
+                    Color.clear
+
+                    ForEach(hourMarks, id: \.self) { hour in
+                        let y = yForMinute(hour * 60)
+                        let tooCloseToNow = showNowLine && abs(y - nowY) < 14
+                        if !tooCloseToNow {
+                            Text("\(hour):00")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .frame(width: gutterWidth, height: 14, alignment: .trailing)
+                                .offset(y: verticalInset + y - 7)
+                        }
+                    }
+
+                    if showHalfHours {
+                        ForEach(halfHourMarks, id: \.self) { hour in
+                            let y = yForMinute(hour * 60 + 30)
+                            let tooCloseToNow = showNowLine && abs(y - nowY) < 14
+                            if !tooCloseToNow {
+                                Text("\(hour):30")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary.opacity(0.75))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                                    .frame(width: gutterWidth, height: 14, alignment: .trailing)
+                                    .offset(y: verticalInset + y - 7)
+                            }
+                        }
+                    }
+
+                    if showNowLine {
+                        Text(nowText)
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.blue)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .frame(width: gutterWidth, height: 14, alignment: .trailing)
+                            .offset(y: verticalInset + nowY - 7)
+                    }
+                }
+                .frame(width: gutterWidth, height: timelineHeight + verticalInset * 2, alignment: .topTrailing)
+
+                GeometryReader { proxy in
+                    let trackWidth = max(0, proxy.size.width)
+
+                    ZStack(alignment: .topLeading) {
+                        Color.clear
+
+                        ForEach(hourMarks, id: \.self) { hour in
+                            let y = verticalInset + yForMinute(hour * 60)
+                            Rectangle()
+                                .fill(Color.primary.opacity(0.25))
+                                .frame(width: trackWidth, height: 0.75)
+                                .offset(y: y - 0.375)
+                        }
+                        .zIndex(0)
+
+                        if showHalfHours {
+                            ForEach(halfHourMarks, id: \.self) { hour in
+                                let y = verticalInset + yForMinute(hour * 60 + 30)
+                                Rectangle()
+                                    .fill(Color.primary.opacity(0.13))
+                                    .frame(width: trackWidth, height: 0.5)
+                                    .offset(y: y - 0.25)
+                            }
+                            .zIndex(0)
+                        }
+
+                        ForEach(events) { event in
+                            let y = verticalInset + yForMinute(event.startMinutes)
+                            let height = max(22, CGFloat(event.endMinutes - event.startMinutes) / 60 * hourHeight)
+                            let colCount = CGFloat(max(1, event.columnCount))
+                            let gap: CGFloat = 1.5
+                            let colWidth = max(24, (trackWidth - gap * (colCount - 1)) / colCount)
+                            let x = CGFloat(event.column) * (colWidth + gap)
+
+                            let subject = timetable?.subject(id: event.atom.subjectId)
+                            let teacher = timetable?.teacher(id: event.atom.teacherId)
+                            let room = timetable?.room(id: event.atom.roomId)
+                            let status = statuses[event.index] ?? .none
+                            let tint = TimetableCalendarLayout.tint(for: event.atom, subject: subject, status: status)
+
+                            let blockView = TimetableCalendarBlockView(
+                                event: event,
+                                subject: subject,
+                                teacher: teacher,
+                                room: room,
+                                status: status,
+                                tint: tint,
+                                blockHeight: height,
+                                isSelected: selectedAtomID == event.atom.id
+                            )
+
+                            blockWrapper(event, blockView)
+                                .allowsHitTesting(!suppressBlockTaps)
+                                .frame(width: colWidth, height: height)
+                                .offset(x: x, y: y)
+                                .zIndex(1)
+                        }
+
+                        if showNowLine {
+                            HStack(spacing: 0) {
+                                Circle()
+                                    .fill(Color.blue)
+                                    .frame(width: 8, height: 8)
+                                    .offset(x: -4)
+                                Rectangle()
+                                    .fill(Color.blue)
+                                    .frame(height: 1.5)
+                            }
+                            .frame(width: trackWidth)
+                            .offset(y: verticalInset + nowY - 4)
+                            .zIndex(10)
+                            .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(width: trackWidth, height: timelineHeight + verticalInset * 2, alignment: .topLeading)
+                }
+                .zIndex(1)
+                .frame(height: timelineHeight + verticalInset * 2)
+            }
+            .contentShape(Rectangle())
+            .highPriorityGesture(magnifyGesture)
+            .onDisappear {
+                tapCooldownTask?.cancel()
+            }
+        }
     }
 }
 

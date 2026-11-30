@@ -91,7 +91,7 @@ func (a *APNs) token() (string, error) {
 // errDeadToken means Apple says the device token is no longer valid and should be dropped.
 var errDeadToken = fmt.Errorf("device token is no longer valid")
 
-func (a *APNs) Send(ctx context.Context, d Device, title, body, route string) error {
+func (a *APNs) Send(ctx context.Context, d Device, title, subtitle, body, route string) error {
 	jwt, err := a.token()
 	if err != nil {
 		return err
@@ -100,8 +100,12 @@ func (a *APNs) Send(ctx context.Context, d Device, title, body, route string) er
 	if d.Sandbox {
 		host = "api.sandbox.push.apple.com"
 	}
+	alert := map[string]string{"title": title, "body": body}
+	if subtitle != "" {
+		alert["subtitle"] = subtitle
+	}
 	aps := map[string]any{
-		"alert": map[string]string{"title": title, "body": body},
+		"alert": alert,
 		"sound": "default",
 	}
 	if route != "" {

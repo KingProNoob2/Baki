@@ -126,6 +126,20 @@ struct Hour: Codable, Identifiable {
         return (s, e)
     }
 
+    var minuteRange: (start: Int, end: Int)? {
+        let beg = beginTime.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
+        let end = endTime.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
+        guard beg.count >= 2, end.count >= 2,
+              let bH = Int(beg[0]), let bM = Int(beg[1]),
+              let eH = Int(end[0]), let eM = Int(end[1]) else {
+            return nil
+        }
+        let start = bH * 60 + bM
+        let finish = eH * 60 + eM
+        guard finish > start else { return nil }
+        return (start, finish)
+    }
+
     enum CodingKeys: String, CodingKey {
         case id = "Id"
         case caption = "Caption"

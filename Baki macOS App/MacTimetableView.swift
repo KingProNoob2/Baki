@@ -6,8 +6,17 @@ struct MacTimetableView: View {
     private enum Mode: String, CaseIterable, Identifiable {
         case day = "Den"
         case week = "Týden"
+        case calendar = "Kalendář"
 
         var id: Self { self }
+
+        var systemImage: String {
+            switch self {
+            case .day: return "calendar.day.timeline.left"
+            case .week: return "calendar"
+            case .calendar: return "calendar.badge.clock"
+            }
+        }
     }
 
     @Environment(MacDetailModel.self) private var detail
@@ -53,7 +62,7 @@ struct MacTimetableView: View {
                     .disabled(weekOffset >= TimetableLogic.weekRange.upperBound)
             }
             ToolbarSpacer(.flexible)
-            if mode == .day, !days.isEmpty {
+            if mode != .week, !days.isEmpty {
                 ToolbarItem {
                     Picker("Den", selection: $selectedWeekday) {
                         ForEach(days) { day in
@@ -70,11 +79,11 @@ struct MacTimetableView: View {
                 Menu {
                     Picker("Zobrazení", selection: $mode) {
                         ForEach(Mode.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
+                            Label(mode.rawValue, systemImage: mode.systemImage).tag(mode)
                         }
                     }
                 } label: {
-                    Label("Zobrazení", systemImage: mode == .day ? "calendar.day.timeline.left" : "calendar")
+                    Label("Zobrazení", systemImage: mode.systemImage)
                 }
             }
         }
@@ -119,6 +128,8 @@ struct MacTimetableView: View {
             }
         } else if days.isEmpty {
             ContentUnavailableView("Žádný rozvrh", systemImage: "calendar")
+        } else if mode == .calendar {
+            calendarContent(timetable: timetable, now: now)
         } else {
             List(selection: $selection) {
                 switch mode {
@@ -128,9 +139,49 @@ struct MacTimetableView: View {
                     }
                 case .week:
                     ForEach(days) { daySection($0, timetable: timetable, now: now) }
+                case .calendar:
+                    EmptyView()
                 }
             }
             .macList()
+        }
+    }
+
+    @ViewBuilder
+    private func calendarContent(timetable: TimetableResponse?, now: Date) -> some View {
+        if let day = currentDay {
+            let selectedAtomID: String? = {
+                guard let selection, selection.hasPrefix(day.date + "|"),
+                      let index = Int(selection.dropFirst(day.date.count + 1)) else { return nil }
+                let lessons = TimetableLogic.lessons(in: day)
+                return lessons.indices.contains(index) ? lessons[index].id : nil
+            }()
+
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 8) {
+                    dayHeader(day)
+                        .padding(.horizontal, 16)
+
+                    TimetableCalendarDayView(
+                        day: day,
+                        timetable: timetable,
+                        now: now,
+                        selectedAtomID: selectedAtomID
+                    ) { event, blockView in
+                        Button {
+                            selection = event.id
+                        } label: {
+                            blockView
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.leading, 8)
+                    .padding(.trailing, 12)
+                }
+                .padding(.vertical, 12)
+            }
+        } else {
+            ContentUnavailableView("Žádný rozvrh", systemImage: "calendar")
         }
     }
 

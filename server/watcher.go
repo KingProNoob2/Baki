@@ -114,7 +114,7 @@ func (w *Watcher) logf(format string, args ...any) {
 
 // send pushes to every device of the account. It reports success if at least one delivery worked
 // (or there is nobody to notify), so an item isn't retried forever because one phone is gone.
-func (w *Watcher) send(ctx context.Context, title, message, route string) bool {
+func (w *Watcher) send(ctx context.Context, title, subtitle, message, route string) bool {
 	if ctx.Err() != nil {
 		return false
 	}
@@ -127,7 +127,7 @@ func (w *Watcher) send(ctx context.Context, title, message, route string) bool {
 		if ctx.Err() != nil {
 			return delivered
 		}
-		err := w.apns.Send(ctx, d, title, message, route)
+		err := w.apns.Send(ctx, d, title, subtitle, message, route)
 		switch {
 		case err == nil:
 			delivered = true
@@ -205,6 +205,23 @@ func diffNew(seen *map[string]bool, ids []string, deliver func(id string) bool) 
 	}
 }
 
+var czechWeekdays = []string{"Ne", "Po", "Út", "St", "Čt", "Pá", "So"}
+
+func formatCzechDay(dateStr string, now time.Time) string {
+	t, err := time.ParseInLocation("2006-01-02", dateStr, now.Location())
+	if err != nil {
+		return dateStr
+	}
+	todayStr := now.Format("2006-01-02")
+	if dateStr == todayStr {
+		return "Dnes"
+	}
+	if dateStr == now.AddDate(0, 0, 1).Format("2006-01-02") {
+		return "Zítra"
+	}
+	return fmt.Sprintf("%s %d. %d.", czechWeekdays[t.Weekday()], t.Day(), t.Month())
+}
+
 func (w *Watcher) processMarks(ctx context.Context, r *MarksResponse) {
 	type item struct {
 		subject string
@@ -220,12 +237,37 @@ func (w *Watcher) processMarks(ctx context.Context, r *MarksResponse) {
 	}
 	diffNew(&w.state.Marks, ids, func(id string) bool {
 		it := byID[id]
-		body := strings.TrimSpace(it.mark.Caption)
-		if body == "" {
-			body = strings.TrimSpace(it.mark.Theme)
+		subject := strings.TrimSpace(it.subject)
+		markText := strings.TrimSpace(it.mark.MarkText)
+		var title string
+		switch {
+		case subject != "" && markText != "":
+			title = subject + ": " + markText
+		case subject != "":
+			title = subject
+		case markText != "":
+			title = "Nová známka: " + markText
+		default:
+			title = "Nová známka"
 		}
-		body = truncateRunes(body, 240)
-		return w.send(ctx, fmt.Sprintf("%s: %s", it.subject, it.mark.MarkText), body, "marks")
+
+		detail := strings.TrimSpace(it.mark.Caption)
+		if detail == "" {
+			detail = strings.TrimSpace(it.mark.Theme)
+		}
+		detail = truncateRunes(detail, 140)
+		var body string
+		switch {
+		case detail != "" && it.mark.Weight > 0:
+			body = fmt.Sprintf("%s (váha %d)", detail, it.mark.Weight)
+		case detail != "":
+			body = detail
+		case it.mark.Weight > 0:
+			body = fmt.Sprintf("Váha %d", it.mark.Weight)
+		default:
+			body = "Nová známka"
+		}
+		return w.send(ctx, title, "", truncateRunes(body, 160), "marks")
 	})
 }
 
@@ -241,23 +283,50 @@ func (w *Watcher) processMessages(ctx context.Context, msgs []Message, seen *map
 		if skipRead && m.Read != nil && *m.Read {
 			return true
 		}
-		title := label
 		sender := strings.TrimSpace(m.Sender.Name)
 		if sender == "" {
 			sender = strings.TrimSpace(m.RelevantName)
 		}
-		if sender != "" {
-			title += ": " + sender
+		subject := strings.TrimSpace(m.Title)
+		preview := truncateRunes(cleanHTMLText(m.Text), 140)
+
+		var title, subtitle, body string
+		if route == "noticeboard" {
+			title = "Nástěnka"
+			switch {
+			case subject != "" && preview != "":
+				subtitle = subject
+			case sender != "" && (preview != "" || subject != ""):
+				subtitle = sender
+			}
+			switch {
+			case preview != "":
+				body = preview
+			case subject != "":
+				body = subject
+			case sender != "":
+				body = sender
+			default:
+				body = "Nový příspěvek"
+			}
+		} else {
+			title = sender
+			if title == "" {
+				title = label
+			}
+			if subject != "" && preview != "" {
+				subtitle = subject
+			}
+			switch {
+			case preview != "":
+				body = preview
+			case subject != "":
+				body = subject
+			default:
+				body = "Nová zpráva"
+			}
 		}
-		body := strings.TrimSpace(m.Title)
-		preview := cleanHTMLText(m.Text)
-		if body == "" {
-			body = preview
-		} else if preview != "" {
-			body += " · " + preview
-		}
-		body = truncateRunes(body, 240)
-		return w.send(ctx, title, body, route)
+		return w.send(ctx, title, subtitle, body, route)
 	})
 }
 
@@ -275,8 +344,12 @@ func (w *Watcher) processTimetable(ctx context.Context) error {
 		weeks = append(weeks, r)
 	}
 
+	type timetableAlert struct {
+		subtitle string
+		body     string
+	}
 	today := now.Format("2006-01-02")
-	byID := map[string]string{}
+	byID := map[string]timetableAlert{}
 	var ids []string
 	for _, r := range weeks {
 		subjects := map[string]string{}
@@ -295,6 +368,7 @@ func (w *Watcher) processTimetable(ctx context.Context) error {
 			if date < today {
 				continue
 			}
+			dayLabel := formatCzechDay(date, now)
 			for _, a := range day.Atoms {
 				if a.Change == nil {
 					continue
@@ -307,17 +381,30 @@ func (w *Watcher) processTimetable(ctx context.Context) error {
 					desc = strings.TrimSpace(a.Change.ChangeType)
 				}
 				id := fmt.Sprintf("%s|%d|%s|%s|%s", date, a.HourID, a.SubjectID, strings.TrimSpace(a.Change.ChangeType), desc)
-				name := subjects[a.SubjectID]
-				if name == "" {
-					name = "Hodina"
+				prefix := ""
+				if h := strings.TrimSpace(hours[a.HourID]); h != "" {
+					prefix = h + ". hod. "
 				}
-				byID[id] = truncateRunes(fmt.Sprintf("%s, %s. hodina\n%s", date, hours[a.HourID], name+": "+desc), 240)
+				name := strings.TrimSpace(subjects[a.SubjectID])
+				detail := desc
+				if name != "" && desc != "" {
+					detail = name + " – " + desc
+				} else if name != "" {
+					detail = name
+				} else if detail == "" {
+					detail = "Změna"
+				}
+				byID[id] = timetableAlert{
+					subtitle: dayLabel,
+					body:     truncateRunes(prefix+detail, 160),
+				}
 				ids = append(ids, id)
 			}
 		}
 	}
 	diffNew(&w.state.Changes, ids, func(id string) bool {
-		return w.send(ctx, "Změna v rozvrhu", byID[id], "timetable")
+		alert := byID[id]
+		return w.send(ctx, "Změna rozvrhu", alert.subtitle, alert.body, "timetable")
 	})
 	// Drop changes for days that are over, so the state doesn't grow forever.
 	for id := range w.state.Changes {
