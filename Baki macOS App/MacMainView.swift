@@ -129,6 +129,8 @@ struct MacMainView: View {
         let restore = defaults.bool(forKey: AppTab.restoreKey)
         let saved = defaults.string(forKey: AppSection.lastKey).flatMap(AppSection.init(rawValue:))
         _selection = State(initialValue: restore ? saved ?? .marks : .marks)
+        _user = State(initialValue: BakiClient.shared.cachedUser())
+        _unreadCount = State(initialValue: BakiClient.shared.cachedMessages(type: .received)?.filter(\.isUnread).count ?? 0)
     }
 
     var body: some View {
@@ -205,7 +207,7 @@ struct MacMainView: View {
     /// Signed-in account at the bottom of the sidebar, with a shortcut to Settings.
     private var accountFooter: some View {
         let name = user?.displayName ?? ""
-        let details = [user?.className, user?.userTypeText].compactMap { $0 }.joined(separator: " · ")
+        let details = [user?.className, user?.displayUserType].compactMap { $0 }.joined(separator: " · ")
 
         return HStack(spacing: 10) {
             SenderAvatar(name: name.isEmpty ? nil : name)

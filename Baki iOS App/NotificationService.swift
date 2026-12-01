@@ -328,32 +328,32 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         switch category {
         case .marks:
             guard snapshot.seenMarkIds == nil else { return }
-            if let response = try? await BakiClient.shared.fetchMarks(recordSnapshot: false),
+            if let response = try? await BakiClient.shared.fetchMarks(recordSnapshot: false, fallbackToCache: false),
                !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession {
                 recordMarks(response)
             }
         case .komens:
             guard snapshot.seenKomensIds == nil else { return }
-            if let messages = try? await BakiClient.shared.fetchMessages(type: .received, recordSnapshot: false),
+            if let messages = try? await BakiClient.shared.fetchMessages(type: .received, recordSnapshot: false, fallbackToCache: false),
                !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession {
                 recordMessages(messages, type: .received)
             }
         case .noticeboard:
             guard snapshot.seenNoticeboardIds == nil else { return }
-            if let messages = try? await BakiClient.shared.fetchMessages(type: .noticeboard, recordSnapshot: false),
+            if let messages = try? await BakiClient.shared.fetchMessages(type: .noticeboard, recordSnapshot: false, fallbackToCache: false),
                !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession {
                 recordMessages(messages, type: .noticeboard)
             }
         case .timetable:
             guard snapshot.timetableDays == nil else { return }
             let isWeekend = Calendar.current.isDateInWeekend(Date())
-            if let week1 = try? await BakiClient.shared.fetchTimetable(date: Date(), updatesCache: !isWeekend, recordSnapshot: false),
+            if let week1 = try? await BakiClient.shared.fetchTimetable(date: Date(), updatesCache: !isWeekend, recordSnapshot: false, fallbackToCache: false),
                !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession {
                 recordTimetable(week1)
             }
             guard !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession else { return }
             if let nextWeekDate = Calendar.current.date(byAdding: .day, value: 7, to: Date()),
-               let week2 = try? await BakiClient.shared.fetchTimetable(date: nextWeekDate, updatesCache: isWeekend, recordSnapshot: false),
+               let week2 = try? await BakiClient.shared.fetchTimetable(date: nextWeekDate, updatesCache: isWeekend, recordSnapshot: false, fallbackToCache: false),
                !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession {
                 recordTimetable(week2)
             }
@@ -431,19 +431,19 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
             if checkMarks {
                 remaining += 1
                 group.addTask {
-                    .marks(try? await BakiClient.shared.fetchMarks(recordSnapshot: false, timeout: requestTimeout))
+                    .marks(try? await BakiClient.shared.fetchMarks(recordSnapshot: false, timeout: requestTimeout, fallbackToCache: false))
                 }
             }
             if checkKomens {
                 remaining += 1
                 group.addTask {
-                    .komens(try? await BakiClient.shared.fetchMessages(type: .received, recordSnapshot: false, timeout: requestTimeout))
+                    .komens(try? await BakiClient.shared.fetchMessages(type: .received, recordSnapshot: false, timeout: requestTimeout, fallbackToCache: false))
                 }
             }
             if checkNoticeboard {
                 remaining += 1
                 group.addTask {
-                    .noticeboard(try? await BakiClient.shared.fetchMessages(type: .noticeboard, recordSnapshot: false, timeout: requestTimeout))
+                    .noticeboard(try? await BakiClient.shared.fetchMessages(type: .noticeboard, recordSnapshot: false, timeout: requestTimeout, fallbackToCache: false))
                 }
             }
             if checkTimetable {
@@ -454,7 +454,8 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
                         date: Date(),
                         updatesCache: !isBackground && !isWeekend,
                         recordSnapshot: false,
-                        timeout: requestTimeout
+                        timeout: requestTimeout,
+                        fallbackToCache: false
                     ))
                 }
                 if let nextWeekDate {
@@ -464,7 +465,8 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
                             date: nextWeekDate,
                             updatesCache: !isBackground && isWeekend,
                             recordSnapshot: false,
-                            timeout: requestTimeout
+                            timeout: requestTimeout,
+                            fallbackToCache: false
                         ))
                     }
                 }
@@ -980,7 +982,8 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
                         !atom.changeTypeName.isEmpty ? atom.changeTypeName : nil,
                         !atom.changeType.isEmpty ? atom.changeType : nil]
                 .compactMap { $0 }
-                .first ?? ""
+                .first
+                .map(Change.localizeCzech) ?? ""
             let detail = [atom.subjectName, desc].filter { !$0.isEmpty }.joined(separator: " – ")
             return "\(prefix)\(detail.isEmpty ? "Změna" : detail)"
         }
@@ -997,7 +1000,7 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
                 return new.dayDescription
             }
             if new.dayType != "WorkDay", !new.dayType.isEmpty {
-                return "Změna dne (\(new.dayType))"
+                return "Změna dne (\(Day.localizedDayType(new.dayType)))"
             }
         }
 

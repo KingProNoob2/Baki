@@ -140,12 +140,18 @@ enum ThemesFormat {
 
 #if os(iOS)
 struct ThemesScreen: View {
-    @State private var subjects: [SubjectInfo] = []
+    @State private var subjects: [SubjectInfo]
     @State private var selectedSubjectID: SubjectInfo.ID?
     @State private var isLoading = false
-    @State private var loaded = false
+    @State private var loaded: Bool
     @State private var loadFailed = false
     @State private var searchText = ""
+
+    init() {
+        let cached = BakiClient.shared.cachedSubjects()
+        _subjects = State(initialValue: cached ?? [])
+        _loaded = State(initialValue: cached != nil)
+    }
 
     private var filteredSubjects: [SubjectInfo] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -205,7 +211,6 @@ struct ThemesScreen: View {
             DefaultToolbarItem(kind: .search, placement: .topBarTrailing)
         }
         .task {
-            guard !loaded else { return }
             await load()
         }
         .refreshable { await load() }
@@ -301,13 +306,27 @@ struct SubjectThemesDetailScreen: View {
     let subject: SubjectInfo
     var isEmbeddedInSplit: Bool = false
 
-    @State private var themes: [SubjectTheme] = []
+    @State private var themes: [SubjectTheme]
     @State private var resolvedSubject: Subject?
     @State private var isLoading = false
-    @State private var loaded = false
+    @State private var loaded: Bool
     @State private var loadFailed = false
     @State private var searchText = ""
     @State private var sortOrder: ThemeSortOrder = SavedMode.load("themesSort", default: .newest)
+
+    init(subject: SubjectInfo, isEmbeddedInSplit: Bool = false) {
+        self.subject = subject
+        self.isEmbeddedInSplit = isEmbeddedInSplit
+        if let cached = BakiClient.shared.cachedSubjectThemes(subjectId: subject.subjectID) {
+            _themes = State(initialValue: cached.themes)
+            _resolvedSubject = State(initialValue: cached.subject)
+            _loaded = State(initialValue: true)
+        } else {
+            _themes = State(initialValue: [])
+            _resolvedSubject = State(initialValue: nil)
+            _loaded = State(initialValue: false)
+        }
+    }
 
     private var title: String {
         let name = resolvedSubject?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

@@ -21,10 +21,17 @@ struct MessagesScreen: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.allowsDuoSplit) private var allowsDuoSplit
 
-    @State private var messages: [KomensMessage] = []
+    @State private var messages: [KomensMessage]
     @State private var isLoading: Bool = false
-    @State private var hasLoaded = false
+    @State private var hasLoaded: Bool
     @State private var loadFailed = false
+
+    init(type: BakiClient.MessageType) {
+        self.type = type
+        let cached = BakiClient.shared.cachedMessages(type: type)
+        _messages = State(initialValue: cached ?? [])
+        _hasLoaded = State(initialValue: cached != nil)
+    }
     @State private var showingCompose = false
     @State private var searchText = ""
     @State private var isSearching = false
@@ -909,7 +916,15 @@ struct ComposeMessageView: View {
     }
 
     private func loadTypes() async {
-        isLoading = true
+        if types.isEmpty, let cached = BakiClient.shared.cachedMessageTypes() {
+            types = cached.messageTypes
+            if selectedTypeID == nil {
+                selectedTypeID = types.first?.id
+                selectedRecipientTypeID = types.first?.recipientsTypes.first?.id
+                applyDefaultRecipients()
+            }
+        }
+        isLoading = types.isEmpty
         loadFailed = false
         do {
             let response = try await BakiClient.shared.fetchMessageTypes()
@@ -920,7 +935,9 @@ struct ComposeMessageView: View {
                 applyDefaultRecipients()
             }
         } catch {
-            loadFailed = true
+            if types.isEmpty {
+                loadFailed = true
+            }
         }
         isLoading = false
     }

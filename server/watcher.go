@@ -207,6 +207,70 @@ func diffNew(seen *map[string]bool, ids []string, deliver func(id string) bool) 
 
 var czechWeekdays = []string{"Ne", "Po", "Út", "St", "Čt", "Pá", "So"}
 
+func localizeCzechChange(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	exact := map[string]string{
+		"canceled":       "Zrušeno",
+		"cancelled":      "Zrušeno",
+		"removed":        "Odpadá",
+		"added":          "Přidaná hodina",
+		"room":           "Změna místnosti",
+		"substitution":   "Suplování",
+		"change":         "Změna výuky",
+		"change of room": "Změna místnosti",
+		"room change":    "Změna místnosti",
+		"event":          "Akce",
+		"holiday":        "Prázdniny",
+		"director's day": "Ředitelské volno",
+		"director day":   "Ředitelské volno",
+		"moved":          "Přesunuto",
+		"changed":        "Změněno",
+	}
+	if mapped, ok := exact[lower]; ok {
+		return mapped
+	}
+	prefixes := []struct {
+		prefix      string
+		replacement string
+	}{
+		{"change of room:", "Změna místnosti:"},
+		{"room change:", "Změna místnosti:"},
+		{"change of room ", "Změna místnosti "},
+		{"room change ", "Změna místnosti "},
+		{"substitution:", "Suplování:"},
+		{"substitution ", "Suplování "},
+		{"canceled:", "Zrušeno:"},
+		{"cancelled:", "Zrušeno:"},
+		{"canceled ", "Zrušeno "},
+		{"cancelled ", "Zrušeno "},
+		{"removed:", "Odpadá:"},
+		{"removed ", "Odpadá "},
+		{"added:", "Přidáno:"},
+		{"added ", "Přidáno "},
+		{"moved to:", "Přesunuto na:"},
+		{"moved from:", "Přesunuto z:"},
+		{"merged with:", "Spojeno s:"},
+		{"joined with:", "Spojeno s:"},
+		{"replaced by:", "Nahrazeno:"},
+		{"changed to:", "Změněno na:"},
+		{"event:", "Akce:"},
+	}
+	for _, p := range prefixes {
+		if strings.HasPrefix(lower, p.prefix) {
+			suffix := strings.TrimSpace(trimmed[len(p.prefix):])
+			if suffix == "" {
+				return strings.TrimRight(p.replacement, ": ")
+			}
+			return p.replacement + " " + suffix
+		}
+	}
+	return trimmed
+}
+
 func formatCzechDay(dateStr string, now time.Time) string {
 	t, err := time.ParseInLocation("2006-01-02", dateStr, now.Location())
 	if err != nil {
@@ -381,6 +445,7 @@ func (w *Watcher) processTimetable(ctx context.Context) error {
 					desc = strings.TrimSpace(a.Change.ChangeType)
 				}
 				id := fmt.Sprintf("%s|%d|%s|%s|%s", date, a.HourID, a.SubjectID, strings.TrimSpace(a.Change.ChangeType), desc)
+				desc = localizeCzechChange(desc)
 				prefix := ""
 				if h := strings.TrimSpace(hours[a.HourID]); h != "" {
 					prefix = h + ". hod. "

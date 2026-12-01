@@ -8,10 +8,25 @@ struct KomensScreen: View {
         var id: String { (isNotice ? "n-" : "k-") + message.id }
     }
 
-    @State private var entries: [Entry] = []
+    @State private var entries: [Entry]
     @State private var isLoading: Bool = false
-    @State private var loaded: Bool = false
+    @State private var loaded: Bool
     @State private var loadFailed: Bool = false
+
+    init() {
+        let komens = BakiClient.shared.cachedMessages(type: .received)
+        let board = BakiClient.shared.cachedMessages(type: .noticeboard)
+        if komens != nil || board != nil {
+            let seeded = ((komens ?? []).map { Entry(message: $0, isNotice: false) }
+                + (board ?? []).map { Entry(message: $0, isNotice: true) })
+                .sorted { ($0.message.parsedDate ?? .distantPast) > ($1.message.parsedDate ?? .distantPast) }
+            _entries = State(initialValue: seeded)
+            _loaded = State(initialValue: true)
+        } else {
+            _entries = State(initialValue: [])
+            _loaded = State(initialValue: false)
+        }
+    }
 
     var body: some View {
         Group {

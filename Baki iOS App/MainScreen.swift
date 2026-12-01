@@ -186,6 +186,8 @@ struct MainTabView: View {
         let restore = defaults.bool(forKey: AppTab.restoreKey)
         let saved = defaults.string(forKey: AppTab.lastKey).flatMap(AppTab.init(rawValue:))
         _selection = State(initialValue: restore ? saved ?? .marks : .marks)
+        _user = State(initialValue: BakiClient.shared.cachedUser())
+        _unreadCount = State(initialValue: BakiClient.shared.cachedMessages(type: .received)?.filter(\.isUnread).count ?? 0)
     }
 
     private var usesMoreSplit: Bool {
@@ -332,7 +334,7 @@ private struct MoreAccountRow: View {
 
     var body: some View {
         let name = user?.displayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let details = [user?.className, user?.userTypeText]
+        let details = [user?.className, user?.displayUserType]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
@@ -583,7 +585,7 @@ struct UserProfileScreen: View {
     private let onUserLoaded: ((UserInfo) -> Void)?
 
     init(initialUser: UserInfo? = nil, onUserLoaded: ((UserInfo) -> Void)? = nil) {
-        _user = State(initialValue: initialUser)
+        _user = State(initialValue: initialUser ?? BakiClient.shared.cachedUser())
         self.onUserLoaded = onUserLoaded
     }
 
@@ -604,7 +606,6 @@ struct UserProfileScreen: View {
         .navigationTitle("Účet")
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            guard user == nil else { return }
             await loadUser()
         }
         .refreshable {
@@ -614,7 +615,7 @@ struct UserProfileScreen: View {
 
     private var profileList: some View {
         let name = user?.displayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let roleText = user?.userTypeText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let roleText = user?.displayUserType ?? ""
         let subtitleParts = [roleText.isEmpty ? nil : roleText.capitalizedFirst, user?.className]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
@@ -655,12 +656,9 @@ struct UserProfileScreen: View {
                     }
                 }
 
-                let displayedRole = roleText.isEmpty
-                    ? (user?.userType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
-                    : roleText
-                if !displayedRole.isEmpty {
+                if !roleText.isEmpty {
                     LabeledContent {
-                        Text(displayedRole.capitalizedFirst)
+                        Text(roleText.capitalizedFirst)
                     } label: {
                         Label("Role", systemImage: "person.badge.key")
                     }

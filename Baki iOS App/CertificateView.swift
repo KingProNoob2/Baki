@@ -3,11 +3,17 @@ import SwiftUI
 
 /// Vysvědčení (iOS): zobrazuje závěrečné známky ze všech pololetí studia.
 struct CertificateScreen: View {
-    @State private var terms: [CertificateTerm] = []
+    @State private var terms: [CertificateTerm]
     @State private var selectedTermId: String?
     @State private var isLoading = false
-    @State private var loaded = false
+    @State private var loaded: Bool
     @State private var loadFailed = false
+
+    init() {
+        let cached = BakiClient.shared.cachedFinalMarks()
+        _terms = State(initialValue: cached ?? [])
+        _loaded = State(initialValue: cached != nil)
+    }
 
     private var selectedTerm: CertificateTerm? {
         if let selectedTermId {

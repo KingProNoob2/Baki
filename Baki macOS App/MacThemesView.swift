@@ -4,13 +4,19 @@ import SwiftUI
 /// Témata (Mac): list of subjects in the middle column, lesson themes in the detail column.
 struct MacThemesView: View {
     @Environment(MacDetailModel.self) private var detail
-    @State private var subjects: [SubjectInfo] = []
+    @State private var subjects: [SubjectInfo]
     @State private var isLoading = false
-    @State private var loaded = false
+    @State private var loaded: Bool
     @State private var loadFailed = false
     @State private var reloadToken = 0
     @State private var selection: String?
     @State private var searchText = ""
+
+    init() {
+        let cached = BakiClient.shared.cachedSubjects()
+        _subjects = State(initialValue: cached ?? [])
+        _loaded = State(initialValue: cached != nil)
+    }
 
     private var filteredSubjects: [SubjectInfo] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -122,13 +128,26 @@ struct MacThemesView: View {
 struct MacSubjectThemesDetailView: View {
     let subject: SubjectInfo
 
-    @State private var themes: [SubjectTheme] = []
+    @State private var themes: [SubjectTheme]
     @State private var resolvedSubject: Subject?
     @State private var isLoading = false
-    @State private var loaded = false
+    @State private var loaded: Bool
     @State private var loadFailed = false
     @State private var reloadToken = 0
     @State private var sortOrder: ThemeSortOrder = SavedMode.load("themesSort", default: .newest)
+
+    init(subject: SubjectInfo) {
+        self.subject = subject
+        if let cached = BakiClient.shared.cachedSubjectThemes(subjectId: subject.subjectID) {
+            _themes = State(initialValue: cached.themes)
+            _resolvedSubject = State(initialValue: cached.subject)
+            _loaded = State(initialValue: true)
+        } else {
+            _themes = State(initialValue: [])
+            _resolvedSubject = State(initialValue: nil)
+            _loaded = State(initialValue: false)
+        }
+    }
 
     private struct IdentifiedTheme: Identifiable {
         let id: String

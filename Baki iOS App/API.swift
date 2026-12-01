@@ -88,6 +88,7 @@ struct CredentialStorage {
         defaults?.removeObject(forKey: "cachedTimetable")
         defaults?.removeObject(forKey: "tokenExpiresAt")
         UserDefaults.standard.removeObject(forKey: "tokenExpiresAt")
+        APICache.shared.clearAll()
         keychain.delete("baseURL")
         keychain.delete("bearer")
         keychain.delete("refreshToken")
@@ -107,6 +108,66 @@ struct CredentialStorage {
         NotificationService.shared.clearState()
         #endif
         NotificationCenter.default.post(name: .bakiDidSignOut, object: nil)
+    }
+}
+
+@MainActor
+final class APICache {
+    static let shared = APICache()
+
+    private var memory: [String: Data] = [:]
+    private let directory: URL?
+
+    private init() {
+        if let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let dir = cachesDir.appendingPathComponent("BakiAPICache", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            self.directory = dir
+        } else {
+            self.directory = nil
+        }
+    }
+
+    func data(forKey key: String) -> Data? {
+        if let cached = memory[key] {
+            return cached
+        }
+        guard let url = fileURL(forKey: key),
+              let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        memory[key] = data
+        return data
+    }
+
+    func store(_ data: Data, forKey key: String) {
+        memory[key] = data
+        guard let url = fileURL(forKey: key) else { return }
+        if let dir = directory {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    func remove(forKey key: String) {
+        memory.removeValue(forKey: key)
+        if let url = fileURL(forKey: key) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    func clearAll() {
+        memory.removeAll()
+        guard let dir = directory else { return }
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    private func fileURL(forKey key: String) -> URL? {
+        guard let dir = directory else { return nil }
+        let safe = key.map { ch -> Character in
+            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_" || ch == "-") ? ch : "_"
+        }
+        return dir.appendingPathComponent(String(safe) + ".json")
     }
 }
 
@@ -166,6 +227,7 @@ final class BakiClient {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("cs-CZ,cs;q=0.9", forHTTPHeaderField: "Accept-Language")
 
         let bodyParams = [
             "client_id": "ANDR",
@@ -197,6 +259,7 @@ final class BakiClient {
         }
 
         resetSession()
+        APICache.shared.clearAll()
         CredentialStorage.baseURL = base
         CredentialStorage.username = username
         CredentialStorage.bearer = accessToken
@@ -272,6 +335,7 @@ final class BakiClient {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("cs-CZ,cs;q=0.9", forHTTPHeaderField: "Accept-Language")
 
         let bodyParams = [
             "client_id": "ANDR",
@@ -309,29 +373,59 @@ final class BakiClient {
         }
     }
 
+    private static let mondayFirstCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.firstWeekday = 2
+        return cal
+    }()
+
+    private func timetableCacheKey(for date: Date) -> String {
+        let weekStart = Self.mondayFirstCalendar.dateInterval(of: .weekOfYear, for: date)?.start ?? date
+        return "timetable_\(BakiDate.string(from: weekStart))"
+    }
+
+    func cachedTimetable(for date: Date = Date()) -> TimetableResponse? {
+        guard CredentialStorage.hasValidSession else { return nil }
+        let key = timetableCacheKey(for: date)
+        if let data = APICache.shared.data(forKey: key),
+           let decoded = try? JSONDecoder().decode(TimetableResponse.self, from: data) {
+            return decoded
+        }
+        if let week = Self.mondayFirstCalendar.dateInterval(of: .weekOfYear, for: date),
+           let cached = CredentialStorage.cachedTimetable,
+           cached.days.contains(where: { BakiDate.parse($0.date).map(week.contains) == true }) {
+            return cached
+        }
+        return nil
+    }
+
     func fetchTimetable(
         date: Date? = nil,
         updatesCache: Bool = true,
         recordSnapshot: Bool = true,
-        timeout: TimeInterval? = nil
+        timeout: TimeInterval? = nil,
+        fallbackToCache: Bool = true
     ) async throws -> TimetableResponse {
-        let generation = sessionGeneration
-        let dateStr = BakiDate.string(from: date ?? Date())
+        let targetDate = date ?? Date()
+        let dateStr = BakiDate.string(from: targetDate)
         let path = "/api/3/timetable/actual?date=\(dateStr)"
-        let data = try await performAuthorizedRequest(path: path, method: "GET", timeout: timeout)
+        let (data, fromCache) = try await fetchCachedData(
+            path: path,
+            method: "GET",
+            cacheKey: timetableCacheKey(for: targetDate),
+            timeout: timeout,
+            fallbackToCache: fallbackToCache
+        )
 
         let response = try JSONDecoder().decode(TimetableResponse.self, from: data)
-        guard sessionGeneration == generation, CredentialStorage.hasValidSession else {
-            throw CancellationError()
-        }
 
-        if updatesCache {
+        if updatesCache && !fromCache {
             CredentialStorage.cacheTimetable(data)
             WidgetCenter.shared.reloadTimelines(ofKind: "BakiTimetableWidget")
         }
 
         #if os(iOS)
-        if recordSnapshot {
+        if recordSnapshot && !fromCache {
             NotificationService.shared.recordTimetable(response)
         }
         #endif
@@ -339,31 +433,50 @@ final class BakiClient {
         return response
     }
 
-    func fetchMarks(recordSnapshot: Bool = true, timeout: TimeInterval? = nil) async throws -> MarksResponse {
-        let generation = sessionGeneration
-        let path = "/api/3/marks"
-        let data = try await performAuthorizedRequest(path: path, method: "GET", timeout: timeout)
+    func cachedMarks() -> MarksResponse? {
+        guard CredentialStorage.hasValidSession,
+              let data = APICache.shared.data(forKey: "marks") else { return nil }
+        return try? JSONDecoder().decode(MarksResponse.self, from: data)
+    }
+
+    func fetchMarks(
+        recordSnapshot: Bool = true,
+        timeout: TimeInterval? = nil,
+        fallbackToCache: Bool = true
+    ) async throws -> MarksResponse {
+        let (data, fromCache) = try await fetchCachedData(
+            path: "/api/3/marks",
+            method: "GET",
+            cacheKey: "marks",
+            timeout: timeout,
+            fallbackToCache: fallbackToCache
+        )
         let response = try JSONDecoder().decode(MarksResponse.self, from: data)
-        guard sessionGeneration == generation, CredentialStorage.hasValidSession else {
-            throw CancellationError()
-        }
         #if os(iOS)
-        if recordSnapshot {
+        if recordSnapshot && !fromCache {
             NotificationService.shared.recordMarks(response)
         }
         #endif
         return response
     }
 
-    func fetchFinalMarks() async throws -> [CertificateTerm] {
-        let path = "/api/3/marks/final"
-        let data = try await performAuthorizedRequest(path: path, method: "GET")
-        let response = try JSONDecoder().decode(FinalMarksResponse.self, from: data)
-        return response.certificateTerms
+    func cachedFinalMarks() -> [CertificateTerm]? {
+        guard CredentialStorage.hasValidSession,
+              let data = APICache.shared.data(forKey: "marks_final") else { return nil }
+        return try? JSONDecoder().decode(FinalMarksResponse.self, from: data).certificateTerms
     }
 
-    func fetchSubjects() async throws -> [SubjectInfo] {
-        let data = try await performAuthorizedRequest(path: "/api/3/subjects", method: "GET")
+    func fetchFinalMarks(fallbackToCache: Bool = true) async throws -> [CertificateTerm] {
+        let (data, _) = try await fetchCachedData(
+            path: "/api/3/marks/final",
+            method: "GET",
+            cacheKey: "marks_final",
+            fallbackToCache: fallbackToCache
+        )
+        return try JSONDecoder().decode(FinalMarksResponse.self, from: data).certificateTerms
+    }
+
+    private func decodeSubjects(from data: Data) throws -> [SubjectInfo] {
         let raw = try JSONDecoder().decode(SubjectsResponse.self, from: data).subjects
         var seen: [String: SubjectInfo] = [:]
         var order: [String] = []
@@ -396,9 +509,36 @@ final class BakiClient {
         return order.compactMap { seen[$0] }
     }
 
-    func fetchSubjectThemes(subjectId: String) async throws -> SubjectThemesResponse {
+    func cachedSubjects() -> [SubjectInfo]? {
+        guard CredentialStorage.hasValidSession,
+              let data = APICache.shared.data(forKey: "subjects") else { return nil }
+        return try? decodeSubjects(from: data)
+    }
+
+    func fetchSubjects(fallbackToCache: Bool = true) async throws -> [SubjectInfo] {
+        let (data, _) = try await fetchCachedData(
+            path: "/api/3/subjects",
+            method: "GET",
+            cacheKey: "subjects",
+            fallbackToCache: fallbackToCache
+        )
+        return try decodeSubjects(from: data)
+    }
+
+    func cachedSubjectThemes(subjectId: String) -> SubjectThemesResponse? {
+        guard CredentialStorage.hasValidSession,
+              let data = APICache.shared.data(forKey: "subject_themes_\(subjectId)") else { return nil }
+        return try? JSONDecoder().decode(SubjectThemesResponse.self, from: data)
+    }
+
+    func fetchSubjectThemes(subjectId: String, fallbackToCache: Bool = true) async throws -> SubjectThemesResponse {
         let encodedId = subjectId.addingPercentEncoding(withAllowedCharacters: Self.formAllowedCharacters) ?? subjectId
-        let data = try await performAuthorizedRequest(path: "/api/3/subjects/themes/\(encodedId)", method: "GET")
+        let (data, _) = try await fetchCachedData(
+            path: "/api/3/subjects/themes/\(encodedId)",
+            method: "GET",
+            cacheKey: "subject_themes_\(subjectId)",
+            fallbackToCache: fallbackToCache
+        )
         return try JSONDecoder().decode(SubjectThemesResponse.self, from: data)
     }
 
@@ -407,27 +547,39 @@ final class BakiClient {
         case noticeboard = "noticeboard"
     }
 
-    func fetchMessages(
-        type: MessageType,
-        recordSnapshot: Bool = true,
-        timeout: TimeInterval? = nil
-    ) async throws -> [KomensMessage] {
-        let generation = sessionGeneration
-        let path = "/api/3/komens/messages/\(type.rawValue)"
-        let data = try await performAuthorizedRequest(path: path, method: "POST", timeout: timeout)
+    private func decodeMessages(from data: Data) throws -> [KomensMessage] {
         let response = try JSONDecoder().decode(KomensResponse.self, from: data)
-        guard sessionGeneration == generation, CredentialStorage.hasValidSession else {
-            throw CancellationError()
-        }
         let messages = response.messages ?? []
-
-        let sorted = messages
+        return messages
             .map { ($0, $0.parsedDate ?? .distantPast) }
             .sorted { $0.1 > $1.1 }
             .map(\.0)
+    }
+
+    func cachedMessages(type: MessageType) -> [KomensMessage]? {
+        guard CredentialStorage.hasValidSession,
+              let data = APICache.shared.data(forKey: "messages_\(type.rawValue)") else { return nil }
+        return try? decodeMessages(from: data)
+    }
+
+    func fetchMessages(
+        type: MessageType,
+        recordSnapshot: Bool = true,
+        timeout: TimeInterval? = nil,
+        fallbackToCache: Bool = true
+    ) async throws -> [KomensMessage] {
+        let path = "/api/3/komens/messages/\(type.rawValue)"
+        let (data, fromCache) = try await fetchCachedData(
+            path: path,
+            method: "POST",
+            cacheKey: "messages_\(type.rawValue)",
+            timeout: timeout,
+            fallbackToCache: fallbackToCache
+        )
+        let sorted = try decodeMessages(from: data)
 
         #if os(iOS)
-        if recordSnapshot {
+        if recordSnapshot && !fromCache {
             NotificationService.shared.recordMessages(sorted, type: type)
         }
         #endif
@@ -443,19 +595,52 @@ final class BakiClient {
         return sorted
     }
 
-    func fetchUser() async throws -> UserInfo {
-        let data = try await performAuthorizedRequest(path: "/api/3/user", method: "GET")
+    func cachedUser() -> UserInfo? {
+        guard CredentialStorage.hasValidSession,
+              let data = APICache.shared.data(forKey: "user") else { return nil }
+        return try? JSONDecoder().decode(UserInfo.self, from: data)
+    }
+
+    func fetchUser(fallbackToCache: Bool = true) async throws -> UserInfo {
+        let (data, _) = try await fetchCachedData(
+            path: "/api/3/user",
+            method: "GET",
+            cacheKey: "user",
+            fallbackToCache: fallbackToCache
+        )
         return try JSONDecoder().decode(UserInfo.self, from: data)
     }
 
-    func fetchAbsence() async throws -> AbsenceResponse {
-        let data = try await performAuthorizedRequest(path: "/api/3/absence/student", method: "GET")
+    func cachedAbsence() -> AbsenceResponse? {
+        guard CredentialStorage.hasValidSession,
+              let data = APICache.shared.data(forKey: "absence") else { return nil }
+        return try? JSONDecoder().decode(AbsenceResponse.self, from: data)
+    }
+
+    func fetchAbsence(fallbackToCache: Bool = true) async throws -> AbsenceResponse {
+        let (data, _) = try await fetchCachedData(
+            path: "/api/3/absence/student",
+            method: "GET",
+            cacheKey: "absence",
+            fallbackToCache: fallbackToCache
+        )
         return try JSONDecoder().decode(AbsenceResponse.self, from: data)
     }
 
-    func fetchHomeworks(from: Date, to: Date) async throws -> [Homework] {
+    func cachedHomeworks() -> [Homework]? {
+        guard CredentialStorage.hasValidSession,
+              let data = APICache.shared.data(forKey: "homeworks") else { return nil }
+        return try? JSONDecoder().decode(HomeworksResponse.self, from: data).homeworks ?? []
+    }
+
+    func fetchHomeworks(from: Date, to: Date, fallbackToCache: Bool = true) async throws -> [Homework] {
         let path = "/api/3/homeworks?from=\(BakiDate.string(from: from))&to=\(BakiDate.string(from: to))"
-        let data = try await performAuthorizedRequest(path: path, method: "GET")
+        let (data, _) = try await fetchCachedData(
+            path: path,
+            method: "GET",
+            cacheKey: "homeworks",
+            fallbackToCache: fallbackToCache
+        )
         return try JSONDecoder().decode(HomeworksResponse.self, from: data).homeworks ?? []
     }
 
@@ -467,8 +652,19 @@ final class BakiClient {
         )
     }
 
-    func fetchMessageTypes() async throws -> KomensMessageTypesResponse {
-        let data = try await performAuthorizedRequest(path: "/api/3/komens/message-types", method: "GET")
+    func cachedMessageTypes() -> KomensMessageTypesResponse? {
+        guard CredentialStorage.hasValidSession,
+              let data = APICache.shared.data(forKey: "komens_message_types") else { return nil }
+        return try? JSONDecoder().decode(KomensMessageTypesResponse.self, from: data)
+    }
+
+    func fetchMessageTypes(fallbackToCache: Bool = true) async throws -> KomensMessageTypesResponse {
+        let (data, _) = try await fetchCachedData(
+            path: "/api/3/komens/message-types",
+            method: "GET",
+            cacheKey: "komens_message_types",
+            fallbackToCache: fallbackToCache
+        )
         return try JSONDecoder().decode(KomensMessageTypesResponse.self, from: data)
     }
 
@@ -489,8 +685,6 @@ final class BakiClient {
 
     func downloadAttachment(_ attachment: KomensAttachment) async throws -> URL {
         let encodedId = attachment.id.addingPercentEncoding(withAllowedCharacters: Self.formAllowedCharacters) ?? attachment.id
-        let data = try await performAuthorizedRequest(path: "/api/3/komens/attachment/\(encodedId)", method: "GET")
-
         let folderName = encodedId.replacingOccurrences(of: "%", with: "_")
         let folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("Attachments", isDirectory: true)
@@ -506,8 +700,45 @@ final class BakiClient {
             sanitized = "Příloha"
         }
         let fileURL = folder.appendingPathComponent(sanitized)
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            return fileURL
+        }
+
+        let data = try await performAuthorizedRequest(path: "/api/3/komens/attachment/\(encodedId)", method: "GET")
         try data.write(to: fileURL, options: .atomic)
         return fileURL
+    }
+
+    private func fetchCachedData(
+        path: String,
+        method: String,
+        cacheKey: String,
+        timeout: TimeInterval? = nil,
+        fallbackToCache: Bool
+    ) async throws -> (data: Data, fromCache: Bool) {
+        let generation = sessionGeneration
+        do {
+            let data = try await performAuthorizedRequest(path: path, method: method, timeout: timeout)
+            guard sessionGeneration == generation, CredentialStorage.hasValidSession else {
+                throw CancellationError()
+            }
+            APICache.shared.store(data, forKey: cacheKey)
+            return (data, false)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw urlError
+        } catch APIError.unauthorized {
+            throw APIError.unauthorized
+        } catch {
+            if fallbackToCache,
+               sessionGeneration == generation,
+               CredentialStorage.hasValidSession,
+               let cached = APICache.shared.data(forKey: cacheKey) {
+                return (cached, true)
+            }
+            throw error
+        }
     }
 
     private func performAuthorizedRequest(
@@ -535,6 +766,7 @@ final class BakiClient {
                 request.timeoutInterval = timeout
             }
             request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+            request.setValue("cs-CZ,cs;q=0.9", forHTTPHeaderField: "Accept-Language")
             if let contentType {
                 request.setValue(contentType, forHTTPHeaderField: "Content-Type")
             }

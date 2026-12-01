@@ -85,20 +85,41 @@ struct MarksScreen: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.allowsDuoSplit) private var allowsDuoSplit
 
-    @State private var subjects: [SubjectMarks] = []
-    @State private var recentMarks: [SubjectMark] = []
+    @State private var subjects: [SubjectMarks]
+    @State private var recentMarks: [SubjectMark]
     @State private var isLoading: Bool = false
-    @State private var hasLoaded: Bool = false
+    @State private var hasLoaded: Bool
     @State private var loadFailed: Bool = false
     @State private var mode: Mode = SavedMode.load("marks", default: .subjects)
-    @State private var expandedSubjects: Set<String> = []
+    @State private var selectedSubjectID: String?
     @State private var selectedMark: SubjectMark?
+
+    init() {
+        if let cached = BakiClient.shared.cachedMarks() {
+            let sorted = cached.subjects.map { MarksLogic.sortedNewestFirst($0) }
+            _subjects = State(initialValue: sorted)
+            _recentMarks = State(initialValue: MarksLogic.makeRecentMarks(from: sorted))
+            _hasLoaded = State(initialValue: true)
+        } else {
+            _subjects = State(initialValue: [])
+            _recentMarks = State(initialValue: [])
+            _hasLoaded = State(initialValue: false)
+        }
+    }
 
     private var usesDuoSplit: Bool {
         allowsDuoSplit && DuoEnvironment.isSplitAvailable(
             horizontalSizeClass: horizontalSizeClass,
             verticalSizeClass: verticalSizeClass
         )
+    }
+
+    private var resolvedSelectedSubject: SubjectMarks? {
+        if let selectedSubjectID,
+           let current = subjects.first(where: { $0.id == selectedSubjectID }) {
+            return current
+        }
+        return subjects.first
     }
 
     private var resolvedSelectedMark: SubjectMark? {
@@ -159,7 +180,9 @@ struct MarksScreen: View {
         GroupedList {
             switch mode {
             case .subjects:
-                subjectSections
+                Section {
+                    subjectRows
+                }
             case .recent:
                 Section {
                     recentRows
@@ -167,49 +190,61 @@ struct MarksScreen: View {
             }
         }
         .groupedList()
-        .listSectionSpacing(.compact)
     }
 
     @ViewBuilder
     private var detailPane: some View {
-        if let item = resolvedSelectedMark {
-            MarkDetailView(
-                mark: item.mark,
-                subject: item.subject,
-                averageText: item.averageText,
-                subjectNote: item.subjectNote,
-                isEmbeddedInSplit: true
-            )
-        } else {
-            ContentUnavailableView(
-                "Vyberte známku",
-                systemImage: "list.number",
-                description: Text("Klepnutím na známku zobrazíte její podrobnosti.")
-            )
+        switch mode {
+        case .subjects:
+            if let subject = resolvedSelectedSubject {
+                SubjectMarksView(item: subject, isEmbeddedInSplit: true)
+                    .id(subject.id)
+            } else {
+                ContentUnavailableView("Vyberte předmět", systemImage: "list.number")
+            }
+        case .recent:
+            if let item = resolvedSelectedMark {
+                MarkDetailView(
+                    mark: item.mark,
+                    subject: item.subject,
+                    averageText: item.averageText,
+                    subjectNote: item.subjectNote,
+                    isEmbeddedInSplit: true
+                )
+            } else {
+                ContentUnavailableView(
+                    "Vyberte známku",
+                    systemImage: "list.number",
+                    description: Text("Klepnutím na známku zobrazíte její podrobnosti.")
+                )
+            }
         }
     }
 
-    private var subjectSections: some View {
+    private var subjectRows: some View {
         ForEach(subjects) { item in
-            Section {
-                if item.marks.isEmpty {
+            if usesDuoSplit {
+                let isSelected = resolvedSelectedSubject?.id == item.id
+                Button {
+                    selectedSubjectID = item.id
+                } label: {
                     subjectLabel(item)
-                } else {
-                    DisclosureGroup(isExpanded: expansionBinding(for: item.id)) {
-                        ForEach(item.marks) { mark in
-                            let entry = SubjectMark(
-                                mark: mark,
-                                subject: item.subject,
-                                averageText: item.averageText,
-                                subjectNote: item.subjectNote
-                            )
-                            markLink(entry: entry) {
-                                markRow(mark)
-                            }
-                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .listRowBackground(isSelected ? Color.accentColor.opacity(0.14) : nil)
+            } else {
+                let hasDetails = !item.marks.isEmpty
+                    || !(item.subjectNote?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                if hasDetails {
+                    NavigationLink {
+                        SubjectMarksView(item: item)
                     } label: {
                         subjectLabel(item)
                     }
+                } else {
+                    subjectLabel(item)
                 }
             }
         }
@@ -245,20 +280,6 @@ struct MarksScreen: View {
         }
     }
 
-
-    private func expansionBinding(for id: String) -> Binding<Bool> {
-        Binding(
-            get: { expandedSubjects.contains(id) },
-            set: { isExpanded in
-                if isExpanded {
-                    expandedSubjects.insert(id)
-                } else {
-                    expandedSubjects.remove(id)
-                }
-            }
-        )
-    }
-
     private func subjectLabel(_ item: SubjectMarks) -> some View {
         let hasNewMarks = item.marks.contains { $0.isNew == true }
         let average = item.averageText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -269,6 +290,7 @@ struct MarksScreen: View {
                 HStack(spacing: 6) {
                     Text(name)
                         .font(.headline)
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                     if hasNewMarks {
                         NewMarkDot()
@@ -283,49 +305,16 @@ struct MarksScreen: View {
             Spacer(minLength: 8)
 
             if !average.isEmpty {
-                let averageBadge = Text("Ø \(average)")
+                Text("Ø \(average)")
                     .font(.subheadline.weight(.semibold).monospacedDigit())
                     .foregroundStyle(MarkColor.forAverage(average))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                averageBadge
                     .background(MarkColor.forAverage(average).opacity(0.18), in: Capsule())
                     .accessibilityLabel("Průměr \(average)")
             }
         }
         .padding(.vertical, 4)
-    }
-
-    private func markRow(_ mark: Mark) -> some View {
-        let caption = mark.caption?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let theme = mark.theme?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-        return HStack(spacing: 12) {
-            MarkBadge(text: mark.displayText)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(caption.isEmpty ? "Známka" : caption)
-                        .font(.body.weight(.medium))
-                        .lineLimit(2)
-                    if mark.isNew == true {
-                        NewMarkDot()
-                    }
-                }
-                if !theme.isEmpty && theme != caption {
-                    Text(theme)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                if let dateStr = mark.markDate {
-                    Text(BakiDate.formatCzechDate(dateStr))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        .padding(.vertical, 2)
     }
 
     private var recentRows: some View {
@@ -393,8 +382,8 @@ struct MarksSkeleton: View {
 
     var body: some View {
         GroupedList {
-            ForEach(Self.subjects, id: \.self) { subject in
-                Section {
+            Section {
+                ForEach(Self.subjects, id: \.self) { subject in
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(subject)
@@ -413,7 +402,6 @@ struct MarksSkeleton: View {
             }
         }
         .groupedList()
-        .listSectionSpacing(.compact)
         .skeletonPulse()
     }
 }
@@ -479,24 +467,30 @@ enum MarkColor {
 
 struct MarkBadge: View {
     let text: String
+    var size: CGFloat = 44
 
     var body: some View {
         let display = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cornerRadius: CGFloat = size <= 38 ? 10 : 12
+        let font: Font = size <= 38
+            ? .headline.weight(.bold).monospacedDigit()
+            : .title3.weight(.bold).monospacedDigit()
+
         if display.isEmpty {
             Text("–")
-                .font(.title3.weight(.bold).monospacedDigit())
+                .font(font)
                 .foregroundStyle(.secondary)
-                .frame(width: 44, height: 44)
-                .background(Color.secondary.opacity(0.12), in: .rect(cornerRadius: 12, style: .continuous))
+                .frame(width: size, height: size)
+                .background(Color.secondary.opacity(0.12), in: .rect(cornerRadius: cornerRadius, style: .continuous))
         } else {
             let color = MarkColor.forMark(display)
             Text(display)
-                .font(.title3.weight(.bold).monospacedDigit())
+                .font(font)
                 .foregroundStyle(MarkColor.foreground(for: color))
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
-                .frame(width: 44, height: 44)
-                .background(color.gradient, in: .rect(cornerRadius: 12, style: .continuous))
+                .frame(width: size, height: size)
+                .background(color.gradient, in: .rect(cornerRadius: cornerRadius, style: .continuous))
         }
     }
 }
@@ -628,6 +622,119 @@ struct MarkDetailView: View {
         }
         .groupedList()
         .duoDetailNavigationTitle(subjectName, isEmbeddedInSplit: isEmbeddedInSplit)
+    }
+}
+
+struct SubjectMarksView: View {
+    let item: SubjectMarks
+    var isEmbeddedInSplit: Bool = false
+
+    private var subjectName: String {
+        let name = item.subject.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? item.subject.abbrev : name
+    }
+
+    private var average: String {
+        item.averageText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private var subjectNote: String {
+        item.subjectNote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    var body: some View {
+        GroupedList {
+            if isEmbeddedInSplit || !average.isEmpty || !subjectNote.isEmpty {
+                Section {
+                    if isEmbeddedInSplit || !average.isEmpty {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(isEmbeddedInSplit ? subjectName : "Průměr předmětu")
+                                    .font(.headline)
+                                Text(item.marks.isEmpty ? "Bez známek" : MarksLogic.markCountText(item.marks.count))
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            if !average.isEmpty {
+                                Text("Ø \(average)")
+                                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(MarkColor.forAverage(average))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(MarkColor.forAverage(average).opacity(0.18), in: Capsule())
+                                    .accessibilityLabel("Průměr \(average)")
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    if !subjectNote.isEmpty {
+                        Text(subjectNote)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Section("Známky") {
+                if item.marks.isEmpty {
+                    Text("Bez známek")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(item.marks) { mark in
+                        NavigationLink {
+                            MarkDetailView(
+                                mark: mark,
+                                subject: item.subject,
+                                averageText: item.averageText,
+                                subjectNote: item.subjectNote
+                            )
+                        } label: {
+                            SubjectMarkRow(mark: mark)
+                        }
+                    }
+                }
+            }
+        }
+        .groupedList()
+        .duoDetailNavigationTitle(subjectName, isEmbeddedInSplit: isEmbeddedInSplit, inline: true)
+    }
+}
+
+private struct SubjectMarkRow: View {
+    let mark: Mark
+
+    var body: some View {
+        let caption = mark.caption?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let theme = mark.theme?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        HStack(spacing: 12) {
+            MarkBadge(text: mark.displayText)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(caption.isEmpty ? "Známka" : caption)
+                        .font(.body.weight(.medium))
+                        .lineLimit(2)
+                    if mark.isNew == true {
+                        NewMarkDot()
+                    }
+                }
+                if !theme.isEmpty && theme != caption {
+                    Text(theme)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                if let dateStr = mark.markDate {
+                    Text(BakiDate.formatCzechDate(dateStr))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.vertical, 2)
     }
 }
 #endif

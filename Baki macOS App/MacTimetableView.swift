@@ -400,7 +400,7 @@ struct MacLessonDetail: View {
                 Section {
                     Label {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(atom.isCancelled ? "Hodina odpadá" : (change.typeName ?? "Změna rozvrhu"))
+                            Text(atom.isCancelled ? "Hodina odpadá" : change.displayTypeName)
                                 .font(.headline)
                             if !change.displayDescription.isEmpty {
                                 Text(change.displayDescription)

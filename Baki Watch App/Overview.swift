@@ -1,4 +1,97 @@
 import SwiftUI
+import WatchKit
+
+@available(watchOS 27.0, *)
+private extension ReorderDifference where CollectionID == ReorderableSingleCollectionIdentifier {
+    func apply<C>(to collection: inout C)
+        where C: RangeReplaceableCollection,
+              C.Element: Identifiable,
+              C.Element.ID == ItemID
+    {
+        let moving = Set(sources)
+        guard !moving.isEmpty else { return }
+        if case .before(let id) = destination.position, moving.contains(id) {
+            return
+        }
+
+        var moved: [C.Element] = []
+        moved.reserveCapacity(moving.count)
+        collection.removeAll { element in
+            guard moving.contains(element.id) else { return false }
+            moved.append(element)
+            return true
+        }
+
+        switch destination.position {
+        case .before(let id):
+            let index = collection.firstIndex { $0.id == id } ?? collection.endIndex
+            collection.insert(contentsOf: moved, at: index)
+        case .end:
+            collection.append(contentsOf: moved)
+        }
+    }
+}
+
+enum OverviewTile: String, CaseIterable, Identifiable {
+    case marks
+    case timetable
+    case messages
+    case homeworks
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .marks: return "Známky"
+        case .timetable: return "Rozvrh"
+        case .messages: return "Komens"
+        case .homeworks: return "Úkoly"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .marks: return "list.number"
+        case .timetable: return "calendar"
+        case .messages: return "envelope"
+        case .homeworks: return "checklist"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .marks: return .blue
+        case .timetable: return .orange
+        case .messages: return .red
+        case .homeworks: return .green
+        }
+    }
+
+    static let defaultOrder: [OverviewTile] = [.marks, .timetable, .messages, .homeworks]
+    static let storageKey = "watch.overview.tiles.v1"
+
+    static func loadActiveTiles() -> [OverviewTile] {
+        guard let stored = UserDefaults.standard.string(forKey: storageKey) else {
+            return defaultOrder
+        }
+        if stored.isEmpty {
+            return []
+        }
+        var seen = Set<OverviewTile>()
+        var result: [OverviewTile] = []
+        for token in stored.split(separator: ",") {
+            if let tile = OverviewTile(rawValue: String(token)), seen.insert(tile).inserted {
+                result.append(tile)
+            }
+        }
+        return result
+    }
+
+    static func saveActiveTiles(_ tiles: [OverviewTile]) {
+        let encoded = tiles.map(\.rawValue).joined(separator: ",")
+        UserDefaults.standard.set(encoded, forKey: storageKey)
+    }
+}
 
 struct OverviewMark: Identifiable {
     var id: String { mark.id }
@@ -239,7 +332,7 @@ struct TimetableCarouselView: View {
         _isSettled = State(initialValue: initial == 0)
     }
 
-    private static func initialIndex(in lessons: [NextLesson]) -> Int {
+    static func initialIndex(in lessons: [NextLesson]) -> Int {
         let now = Date()
         if let activeIndex = lessons.firstIndex(where: { $0.isNow(at: now) && !$0.atom.isCancelled }) {
             return activeIndex
@@ -692,16 +785,19 @@ struct HomeworksCarouselSkeleton: View {
 }
 
 struct OverviewSkeleton: View {
+    var tiles: [OverviewTile] = OverviewTile.loadActiveTiles()
+
     var body: some View {
         ScrollView {
             VStack(spacing: 10) {
-                MarksCarouselSkeleton()
-
-                TimetableCarouselSkeleton()
-
-                MessagesCarouselSkeleton()
-
-                HomeworksCarouselSkeleton()
+                ForEach(tiles) { tile in
+                    switch tile {
+                    case .marks: MarksCarouselSkeleton()
+                    case .timetable: TimetableCarouselSkeleton()
+                    case .messages: MessagesCarouselSkeleton()
+                    case .homeworks: HomeworksCarouselSkeleton()
+                    }
+                }
 
                 NavigationLink("Menu") {}
                     .skeletonPulse()
@@ -713,24 +809,201 @@ struct OverviewSkeleton: View {
     }
 }
 
+private struct OverviewTileJiggleModifier: ViewModifier {
+    let active: Bool
+    let seed: Int
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var tilted = false
+
+    private var rotationAngle: Double {
+        guard active, !reduceMotion else { return 0 }
+        let magnitude = 1.25
+        let baseDirection = seed.isMultiple(of: 2) ? 1.0 : -1.0
+        return (tilted ? magnitude : -magnitude) * baseDirection
+    }
+
+    private var duration: Double {
+        0.13 + Double(seed % 3) * 0.015
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .rotationEffect(.degrees(rotationAngle))
+            .animation(
+                active && !reduceMotion
+                    ? .easeInOut(duration: duration).repeatForever(autoreverses: true)
+                    : .default,
+                value: tilted
+            )
+            .onAppear {
+                updateJiggleState()
+            }
+            .onChange(of: active) {
+                updateJiggleState()
+            }
+            .onChange(of: reduceMotion) {
+                updateJiggleState()
+            }
+    }
+
+    private func updateJiggleState() {
+        tilted = active && !reduceMotion
+    }
+}
+
+private struct OverviewEmptyEditTileCard: View {
+    let tile: OverviewTile
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(tile.title)
+                .font(.caption2)
+                .bold()
+                .foregroundStyle(tile.tint)
+                .lineLimit(1)
+
+            Spacer()
+
+            HStack(spacing: 6) {
+                Image(systemName: tile.systemImage)
+                    .foregroundStyle(tile.tint)
+                Text("Žádná data")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: 82)
+        .background(tile.tint.opacity(0.15))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+private struct EditableOverviewWidgetCard<Content: View>: View {
+    let tile: OverviewTile
+    let isJiggling: Bool
+    let seed: Int
+    let onRemove: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .allowsHitTesting(false)
+            .contentShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(alignment: .topLeading) {
+                Button(action: onRemove) {
+                    Image(systemName: "minus.circle.fill")
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, .red)
+                        .font(.system(size: 20))
+                }
+                .buttonStyle(.plain)
+                .offset(x: -5, y: -5)
+                .accessibilityLabel("Odebrat \(tile.title)")
+            }
+            .modifier(OverviewTileJiggleModifier(active: isJiggling, seed: seed))
+    }
+}
+
+private struct AddableOverviewTileRow: View {
+    let tile: OverviewTile
+    let onAdd: () -> Void
+
+    var body: some View {
+        Button(action: onAdd) {
+            HStack(spacing: 6) {
+                Image(systemName: "plus.circle.fill")
+                    .font(.system(size: 18))
+                    .foregroundStyle(.green)
+
+                Image(systemName: tile.systemImage)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tile.tint)
+                    .frame(width: 16)
+
+                Text(tile.title)
+                    .font(.footnote.bold())
+                    .lineLimit(1)
+
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: 10))
+            .background(Color.secondary.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Přidat \(tile.title)")
+    }
+}
+
 struct Overview: View {
     @Environment(\.scenePhase) private var scenePhase
 
-    @State private var subjects: [SubjectMarks] = []
+    @State private var subjects: [SubjectMarks]
     @State private var timetable: TimetableResponse?
-    @State private var receivedMessages: [KomensMessage] = []
-    @State private var noticeMessages: [KomensMessage] = []
-    @State private var homeworkStore = HomeworkStore()
+    @State private var receivedMessages: [KomensMessage]
+    @State private var noticeMessages: [KomensMessage]
+    @State private var homeworkStore: HomeworkStore
 
-    @State private var latestMarks: [OverviewMark] = []
-    @State private var latestMessages: [KomensMessage] = []
-    @State private var displayedDayLessons: [NextLesson] = []
+    @State private var latestMarks: [OverviewMark]
+    @State private var latestMessages: [KomensMessage]
+    @State private var displayedDayLessons: [NextLesson]
 
-    @State private var isLoading = true
+    @State private var activeTiles: [OverviewTile] = OverviewTile.loadActiveTiles()
+    @State private var isEditing = false
+    @State private var draggingTile: OverviewTile?
+    @State private var dragOffset: CGFloat = 0
+    @State private var dragOriginOffset: CGFloat = 0
+
+    @State private var isLoading: Bool
     @State private var hasLoaded = false
     @State private var lastLoadedAt: Date?
     @State private var showsSkeleton = false
     @State private var loadFailed = false
+
+    init() {
+        let cachedSubjects = BakiClient.shared.cachedMarks()?.subjects ?? []
+        let cachedTimetable = BakiClient.shared.cachedTimetable(for: Self.initialTimetableQueryDate())
+            ?? CredentialStorage.cachedTimetable
+        let cachedReceived = BakiClient.shared.cachedMessages(type: .received) ?? []
+        let cachedNotices = BakiClient.shared.cachedMessages(type: .noticeboard) ?? []
+        let store = HomeworkStore()
+
+        _subjects = State(initialValue: cachedSubjects)
+        _timetable = State(initialValue: cachedTimetable)
+        _receivedMessages = State(initialValue: cachedReceived)
+        _noticeMessages = State(initialValue: cachedNotices)
+        _homeworkStore = State(initialValue: store)
+
+        _latestMarks = State(initialValue: Self.makeLatestMarks(from: cachedSubjects))
+        _latestMessages = State(initialValue: Self.makeLatestMessages(cachedReceived + cachedNotices))
+        _displayedDayLessons = State(initialValue: Self.lessons(from: cachedTimetable))
+
+        let hasCache = cachedTimetable != nil
+            || !cachedSubjects.isEmpty
+            || !cachedReceived.isEmpty
+            || !cachedNotices.isEmpty
+            || store.hasLoaded
+        _isLoading = State(initialValue: !hasCache)
+    }
+
+    private static func initialTimetableQueryDate() -> Date {
+        let now = Date()
+        let weekday = Calendar.current.component(.weekday, from: now)
+        let daysAhead = weekday == 7 ? 2 : (weekday == 1 ? 1 : 0)
+        return daysAhead > 0 ? (Calendar.current.date(byAdding: .day, value: daysAhead, to: now) ?? now) : now
+    }
+
+    private var availableTiles: [OverviewTile] {
+        OverviewTile.allCases.filter { !activeTiles.contains($0) }
+    }
 
     private enum LoadResult {
         case marks(MarksResponse?)
@@ -870,73 +1143,298 @@ struct Overview: View {
         displayedDayLessons = Self.lessons(from: timetable)
     }
 
+    @ViewBuilder
+    private func tileView(for tile: OverviewTile) -> some View {
+        switch tile {
+        case .marks:
+            if !latestMarks.isEmpty {
+                MarksCarouselView(marks: latestMarks)
+            } else if isLoading && subjects.isEmpty {
+                MarksCarouselSkeleton()
+            }
+        case .timetable:
+            if !displayedDayLessons.isEmpty {
+                TimetableCarouselView(lessons: displayedDayLessons)
+            } else if isLoading && timetable == nil {
+                TimetableCarouselSkeleton()
+            }
+        case .messages:
+            if !latestMessages.isEmpty {
+                MessagesCarouselView(messages: latestMessages)
+            } else if isLoading && receivedMessages.isEmpty && noticeMessages.isEmpty {
+                MessagesCarouselSkeleton()
+            }
+        case .homeworks:
+            if !pendingHomeworks.isEmpty {
+                HomeworksCarouselView(homeworks: pendingHomeworks, store: homeworkStore)
+            } else if homeworkStore.hasLoaded {
+                NavigationLink {
+                    HomeworkScreen()
+                } label: {
+                    OverviewHomeworkDoneCardView()
+                }
+                .buttonStyle(.plain)
+            } else if isLoading {
+                HomeworksCarouselSkeleton()
+            }
+        }
+    }
+
+    private func enterEditMode() {
+        WKInterfaceDevice.current().play(.click)
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+            isEditing = true
+        }
+    }
+
+    private func exitEditMode() {
+        WKInterfaceDevice.current().play(.success)
+        draggingTile = nil
+        dragOffset = 0
+        dragOriginOffset = 0
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+            isEditing = false
+        }
+    }
+
+    private func removeTile(_ tile: OverviewTile) {
+        WKInterfaceDevice.current().play(.click)
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+            activeTiles.removeAll { $0 == tile }
+        }
+    }
+
+    private func addTile(_ tile: OverviewTile) {
+        guard !activeTiles.contains(tile) else { return }
+        WKInterfaceDevice.current().play(.click)
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+            activeTiles.append(tile)
+        }
+    }
+
+    @ViewBuilder
+    private func editTileCardContent(for tile: OverviewTile) -> some View {
+        switch tile {
+        case .marks:
+            if let first = latestMarks.first {
+                OverviewMarkCardView(item: first)
+            } else {
+                OverviewEmptyEditTileCard(tile: .marks)
+            }
+        case .timetable:
+            if !displayedDayLessons.isEmpty {
+                OverviewTimetableCardView(lesson: displayedDayLessons[TimetableCarouselView.initialIndex(in: displayedDayLessons)])
+            } else {
+                OverviewEmptyEditTileCard(tile: .timetable)
+            }
+        case .messages:
+            if let first = latestMessages.first {
+                OverviewMessageCardView(message: first)
+            } else {
+                OverviewEmptyEditTileCard(tile: .messages)
+            }
+        case .homeworks:
+            if let first = pendingHomeworks.first {
+                OverviewHomeworkCardView(homework: first)
+            } else if homeworkStore.hasLoaded {
+                OverviewHomeworkDoneCardView()
+            } else {
+                OverviewEmptyEditTileCard(tile: .homeworks)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var editableTilesSection: some View {
+        if activeTiles.isEmpty {
+            Text("Žádné dlaždice")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .padding(.vertical, 8)
+        } else if #available(watchOS 27.0, *) {
+            VStack(spacing: 12) {
+                ForEach(activeTiles) { tile in
+                    EditableOverviewWidgetCard(
+                        tile: tile,
+                        isJiggling: true,
+                        seed: OverviewTile.allCases.firstIndex(of: tile) ?? 0,
+                        onRemove: { removeTile(tile) }
+                    ) {
+                        editTileCardContent(for: tile)
+                    }
+                }
+                .reorderable()
+            }
+            .reorderContainer(for: OverviewTile.self) { difference in
+                WKInterfaceDevice.current().play(.click)
+                difference.apply(to: &activeTiles)
+            }
+            .padding(.horizontal, 6)
+            .padding(.top, 4)
+        } else {
+            VStack(spacing: 12) {
+                ForEach(activeTiles) { tile in
+                    let isDragged = draggingTile == tile
+                    EditableOverviewWidgetCard(
+                        tile: tile,
+                        isJiggling: !isDragged,
+                        seed: OverviewTile.allCases.firstIndex(of: tile) ?? 0,
+                        onRemove: { removeTile(tile) }
+                    ) {
+                        editTileCardContent(for: tile)
+                    }
+                    .scaleEffect(isDragged ? 1.04 : 1.0)
+                    .shadow(color: .black.opacity(isDragged ? 0.45 : 0), radius: 8, y: 4)
+                    .offset(y: isDragged ? dragOffset : 0)
+                    .zIndex(isDragged ? 10 : 0)
+                    .gesture(
+                        DragGesture(minimumDistance: 6, coordinateSpace: .named("overviewReorderStack"))
+                            .onChanged { value in
+                                if draggingTile != tile {
+                                    draggingTile = tile
+                                    dragOriginOffset = 0
+                                    WKInterfaceDevice.current().play(.click)
+                                }
+
+                                let stride: CGFloat = 94
+                                let displayed = value.translation.height - dragOriginOffset
+                                if let index = activeTiles.firstIndex(of: tile) {
+                                    if displayed > stride * 0.55, index + 1 < activeTiles.count {
+                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                                            activeTiles.swapAt(index, index + 1)
+                                        }
+                                        dragOriginOffset += stride
+                                        WKInterfaceDevice.current().play(.click)
+                                    } else if displayed < -stride * 0.55, index - 1 >= 0 {
+                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                                            activeTiles.swapAt(index, index - 1)
+                                        }
+                                        dragOriginOffset -= stride
+                                        WKInterfaceDevice.current().play(.click)
+                                    }
+                                }
+                                dragOffset = value.translation.height - dragOriginOffset
+                            }
+                            .onEnded { _ in
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                                    draggingTile = nil
+                                    dragOffset = 0
+                                    dragOriginOffset = 0
+                                }
+                            }
+                    )
+                }
+            }
+            .coordinateSpace(name: "overviewReorderStack")
+            .padding(.horizontal, 6)
+            .padding(.top, 4)
+        }
+    }
+
     var body: some View {
         Group {
-            if showsSkeleton || (isLoading && !hasAnyData) {
-                OverviewSkeleton()
+            if showsSkeleton || (isLoading && !hasAnyData && !isEditing) {
+                OverviewSkeleton(tiles: activeTiles)
             } else {
                 ScrollView {
                     VStack(spacing: 10) {
-                        if !latestMarks.isEmpty {
-                            MarksCarouselView(marks: latestMarks)
-                        } else if isLoading && subjects.isEmpty {
-                            MarksCarouselSkeleton()
-                        }
+                        if isEditing {
+                            editableTilesSection
 
-                        if !displayedDayLessons.isEmpty {
-                            TimetableCarouselView(lessons: displayedDayLessons)
-                        } else if isLoading && timetable == nil {
-                            TimetableCarouselSkeleton()
-                        }
+                            if !availableTiles.isEmpty {
+                                Text("Přidat")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.top, 4)
 
-                        if !latestMessages.isEmpty {
-                            MessagesCarouselView(messages: latestMessages)
-                        } else if isLoading && receivedMessages.isEmpty && noticeMessages.isEmpty {
-                            MessagesCarouselSkeleton()
-                        }
-
-                        if !pendingHomeworks.isEmpty {
-                            HomeworksCarouselView(homeworks: pendingHomeworks, store: homeworkStore)
-                        } else if homeworkStore.hasLoaded {
-                            NavigationLink {
-                                HomeworkScreen()
-                            } label: {
-                                OverviewHomeworkDoneCardView()
+                                ForEach(availableTiles) { tile in
+                                    AddableOverviewTileRow(tile: tile) {
+                                        addTile(tile)
+                                    }
+                                }
                             }
-                            .buttonStyle(.plain)
-                        } else if isLoading {
-                            HomeworksCarouselSkeleton()
-                        }
 
-                        if loadFailed && !isLoading {
-                            Text("Data se nepodařilo načíst")
-                                .font(.caption2)
+                            Button("Hotovo") {
+                                exitEditMode()
+                            }
+                            .padding(.top, 4)
+
+                            if activeTiles != OverviewTile.defaultOrder {
+                                Button("Výchozí") {
+                                    WKInterfaceDevice.current().play(.click)
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                                        activeTiles = OverviewTile.defaultOrder
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.footnote)
                                 .foregroundStyle(.secondary)
-                        }
-
-                        NavigationLink("Menu") {
-                            MainScreen()
-                        } .tint(.blue)
-
-                        Button {
-                            showsSkeleton = true
-                            Task { await loadData() }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "arrow.clockwise")
-                                Text("Obnovit")
                             }
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+                        } else {
+                            if activeTiles.isEmpty {
+                                Text("Žádné dlaždice")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.vertical, 12)
+                            } else {
+                                ForEach(activeTiles) { tile in
+                                    tileView(for: tile)
+                                        .simultaneousGesture(
+                                            LongPressGesture(minimumDuration: 0.5)
+                                                .onEnded { _ in enterEditMode() }
+                                        )
+                                }
+                            }
+
+                            if loadFailed && !isLoading {
+                                Text("Data se nepodařilo načíst")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            NavigationLink("Menu") {
+                                MainScreen()
+                            } .tint(.blue)
+
+                            HStack(spacing: 14) {
+                                Button {
+                                    showsSkeleton = true
+                                    Task { await loadData() }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "arrow.clockwise")
+                                        Text("Obnovit")
+                                    }
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isLoading)
+
+                                Button {
+                                    enterEditMode()
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "slider.horizontal.3")
+                                        Text("Upravit")
+                                    }
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.top, 10)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(isLoading)
-                        .padding(.top, 10)
                     }
                     .padding(.top, 55)
                 }
-                .bakiHeader("Baki", blurred: true)
+                .scrollDisabled(draggingTile != nil)
+                .bakiHeader(isEditing ? "Upravit" : "Baki", blurred: true)
             }
+        }
+        .onChange(of: activeTiles) {
+            OverviewTile.saveActiveTiles(activeTiles)
         }
         .navigationBarBackButtonHidden(true)
         .onAppear {

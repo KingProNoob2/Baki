@@ -23,13 +23,67 @@ struct MarksScreen: View {
         }
     }
 
-    @State private var subjects: [SubjectMarks] = []
-    @State private var recentMarks: [SubjectMark] = []
+    @State private var subjects: [SubjectMarks]
+    @State private var recentMarks: [SubjectMark]
     @State private var isLoading: Bool = false
-    @State private var loaded: Bool = false
+    @State private var loaded: Bool
     @State private var loadFailed: Bool = false
     @State private var expandedSubjects: Set<String> = []
     @AppStorage("savedMode_marks") private var storedMode: String = Mode.subjects.rawValue
+
+    init() {
+        if let cached = BakiClient.shared.cachedMarks() {
+            let sorted = cached.subjects.map { item -> SubjectMarks in
+                let marks = item.marks
+                    .map { (mark: $0, date: $0.parsedDate ?? .distantPast) }
+                    .sorted {
+                        if $0.date != $1.date { return $0.date > $1.date }
+                        let new1 = $0.mark.isNew == true
+                        let new2 = $1.mark.isNew == true
+                        if new1 != new2 { return new1 }
+                        return $0.mark.id > $1.mark.id
+                    }
+                    .map(\.mark)
+                return SubjectMarks(
+                    marks: marks,
+                    subject: item.subject,
+                    averageText: item.averageText,
+                    subjectNote: item.subjectNote,
+                    pointsOnly: item.pointsOnly,
+                    markPredictionEnabled: item.markPredictionEnabled
+                )
+            }
+            let recent = sorted
+                .flatMap { subject in
+                    subject.marks.map { mark in
+                        (
+                            item: SubjectMark(
+                                mark: mark,
+                                subject: subject.subject,
+                                averageText: subject.averageText,
+                                subjectNote: subject.subjectNote
+                            ),
+                            date: mark.parsedDate ?? .distantPast
+                        )
+                    }
+                }
+                .sorted {
+                    if $0.date != $1.date { return $0.date > $1.date }
+                    let new1 = $0.item.mark.isNew == true
+                    let new2 = $1.item.mark.isNew == true
+                    if new1 != new2 { return new1 }
+                    return $0.item.mark.id > $1.item.mark.id
+                }
+                .map(\.item)
+            _subjects = State(initialValue: sorted)
+            _recentMarks = State(initialValue: recent)
+            _loaded = State(initialValue: true)
+        } else {
+            _subjects = State(initialValue: [])
+            _recentMarks = State(initialValue: [])
+            _loaded = State(initialValue: false)
+        }
+    }
 
     private var mode: Mode {
         Mode(rawValue: storedMode) ?? .subjects

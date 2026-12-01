@@ -8,6 +8,13 @@ final class HomeworkStore {
     var loadFailed = false
     var togglingIDs: Set<String> = []
 
+    init() {
+        if let cached = BakiClient.shared.cachedHomeworks() {
+            self.homeworks = cached
+            self.hasLoaded = true
+        }
+    }
+
     func load() async {
         isLoading = true
         defer { isLoading = false }

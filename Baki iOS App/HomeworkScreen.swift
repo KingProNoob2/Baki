@@ -9,6 +9,13 @@ final class HomeworkStore {
     var toggleFailed = false
     var togglingIDs: Set<String> = []
 
+    init() {
+        if let cached = BakiClient.shared.cachedHomeworks() {
+            self.homeworks = cached
+            self.hasLoaded = true
+        }
+    }
+
     private var today: Date { Calendar.current.startOfDay(for: Date()) }
 
     var pending: [Homework] {

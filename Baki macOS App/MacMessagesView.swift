@@ -7,14 +7,21 @@ struct MacMessagesView: View {
     let type: BakiClient.MessageType
 
     @Environment(MacDetailModel.self) private var detail
-    @State private var messages: [KomensMessage] = []
+    @State private var messages: [KomensMessage]
     @State private var isLoading = false
-    @State private var loaded = false
+    @State private var loaded: Bool
     @State private var loadFailed = false
     @State private var reloadToken = 0
     @State private var showingCompose = false
     @State private var searchText = ""
     @State private var selection: KomensMessage.ID?
+
+    init(type: BakiClient.MessageType) {
+        self.type = type
+        let cached = BakiClient.shared.cachedMessages(type: type)
+        _messages = State(initialValue: cached ?? [])
+        _loaded = State(initialValue: cached != nil)
+    }
 
     private var title: String {
         switch type {

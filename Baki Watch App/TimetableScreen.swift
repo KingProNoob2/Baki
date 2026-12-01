@@ -311,15 +311,23 @@ struct TimetableScreen: View {
         return calendar.dateInterval(of: .weekOfYear, for: shifted)
     }
 
+    @MainActor
     private static func initialWeeks() -> [Int: TimetableResponse] {
-        guard let cached = CredentialStorage.cachedTimetable else { return [:] }
-        for offset in [0, 1] {
-            if let week = weekInterval(for: offset),
-               cached.days.contains(where: { BakiDate.parse($0.date).map(week.contains) == true }) {
-                return [offset: cached]
+        var result: [Int: TimetableResponse] = [:]
+        for offset in weekRange {
+            guard let week = weekInterval(for: offset),
+                  let cached = BakiClient.shared.cachedTimetable(for: week.start) else { continue }
+            result[offset] = cached
+        }
+        if result.isEmpty, let cached = CredentialStorage.cachedTimetable {
+            for offset in [0, 1] {
+                if let week = weekInterval(for: offset),
+                   cached.days.contains(where: { BakiDate.parse($0.date).map(week.contains) == true }) {
+                    return [offset: cached]
+                }
             }
         }
-        return [:]
+        return result
     }
 
     private static func weekTitle(for offset: Int) -> String {
@@ -492,7 +500,7 @@ struct LessonDetailView: View {
                             .foregroundStyle(.orange)
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(change.changeType ?? "Změna rozvrhu")
+                            Text(atom.isCancelled ? "Hodina odpadá" : change.displayTypeName)
                                 .font(.caption)
                                 .bold()
                                 .foregroundStyle(.orange)

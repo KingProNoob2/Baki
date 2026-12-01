@@ -183,13 +183,87 @@ struct Change: Codable {
     let typeName: String?
 
     var displayDescription: String {
-        description ?? typeName ?? changeType ?? "Změna výuky"
+        let raw = [description, typeName, changeType]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        return raw.map(Self.localizeCzech) ?? "Změna výuky"
+    }
+
+    var displayTypeName: String {
+        let raw = [typeName, changeType]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        return raw.map(Self.localizeCzech) ?? "Změna rozvrhu"
     }
 
     var isCancelled: Bool {
-        description?.localizedCaseInsensitiveContains("odpad") == true ||
-        changeType?.localizedCaseInsensitiveContains("odpad") == true ||
-        typeName?.localizedCaseInsensitiveContains("odpad") == true
+        let values = [description, changeType, typeName].compactMap { $0 }
+        return values.contains { text in
+            text.localizedCaseInsensitiveContains("odpad") ||
+            text.localizedCaseInsensitiveContains("zruš") ||
+            text.localizedCaseInsensitiveContains("cancel") ||
+            text.localizedCaseInsensitiveContains("removed") ||
+            text.localizedCaseInsensitiveContains("dropped")
+        }
+    }
+
+    nonisolated static func localizeCzech(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let lower = trimmed.lowercased()
+
+        let exactMap: [String: String] = [
+            "canceled": "Zrušeno",
+            "cancelled": "Zrušeno",
+            "removed": "Odpadá",
+            "added": "Přidaná hodina",
+            "room": "Změna místnosti",
+            "substitution": "Suplování",
+            "change": "Změna výuky",
+            "change of room": "Změna místnosti",
+            "room change": "Změna místnosti",
+            "event": "Akce",
+            "holiday": "Prázdniny",
+            "director's day": "Ředitelské volno",
+            "director day": "Ředitelské volno",
+            "moved": "Přesunuto",
+            "changed": "Změněno"
+        ]
+        if let mapped = exactMap[lower] {
+            return mapped
+        }
+
+        let prefixMap: [(prefix: String, replacement: String)] = [
+            ("change of room:", "Změna místnosti:"),
+            ("room change:", "Změna místnosti:"),
+            ("change of room ", "Změna místnosti "),
+            ("room change ", "Změna místnosti "),
+            ("substitution:", "Suplování:"),
+            ("substitution ", "Suplování "),
+            ("canceled:", "Zrušeno:"),
+            ("cancelled:", "Zrušeno:"),
+            ("canceled ", "Zrušeno "),
+            ("cancelled ", "Zrušeno "),
+            ("removed:", "Odpadá:"),
+            ("removed ", "Odpadá "),
+            ("added:", "Přidáno:"),
+            ("added ", "Přidáno "),
+            ("moved to:", "Přesunuto na:"),
+            ("moved from:", "Přesunuto z:"),
+            ("merged with:", "Spojeno s:"),
+            ("joined with:", "Spojeno s:"),
+            ("replaced by:", "Nahrazeno:"),
+            ("changed to:", "Změněno na:"),
+            ("event:", "Akce:")
+        ]
+        for entry in prefixMap where lower.hasPrefix(entry.prefix) {
+            let suffix = String(trimmed.dropFirst(entry.prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return suffix.isEmpty
+                ? entry.replacement.trimmingCharacters(in: CharacterSet(charactersIn: ": "))
+                : "\(entry.replacement) \(suffix)"
+        }
+
+        return trimmed
     }
 
     enum CodingKeys: String, CodingKey {

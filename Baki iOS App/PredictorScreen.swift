@@ -3,11 +3,21 @@ import SwiftUI
 #if os(iOS)
 /// Předvídač (iOS): pick a subject, then play with hypothetical marks for it.
 struct PredictorScreen: View {
-    @State private var subjects: [SubjectMarks] = []
+    @State private var subjects: [SubjectMarks]
     @State private var selectedSubjectID: SubjectMarks.ID?
     @State private var isLoading = false
-    @State private var loaded = false
+    @State private var loaded: Bool
     @State private var loadFailed = false
+
+    init() {
+        if let cached = BakiClient.shared.cachedMarks() {
+            _subjects = State(initialValue: cached.subjects.filter(\.canPredict))
+            _loaded = State(initialValue: true)
+        } else {
+            _subjects = State(initialValue: [])
+            _loaded = State(initialValue: false)
+        }
+    }
 
     private var selectedSubject: SubjectMarks? {
         if let selectedSubjectID {

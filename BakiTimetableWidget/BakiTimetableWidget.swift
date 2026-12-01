@@ -78,6 +78,43 @@ struct Change: Codable {
         }
     }
 
+    var displayDescription: String {
+        let raw = [description, typeName, changeType]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        guard let raw else { return "" }
+        let lower = raw.lowercased()
+        let exactMap: [String: String] = [
+            "canceled": "Zrušeno",
+            "cancelled": "Zrušeno",
+            "removed": "Odpadá",
+            "added": "Přidaná hodina",
+            "room": "Změna místnosti",
+            "substitution": "Suplování",
+            "change": "Změna",
+            "change of room": "Změna místnosti",
+            "room change": "Změna místnosti",
+            "event": "Akce"
+        ]
+        if let mapped = exactMap[lower] { return mapped }
+        let prefixMap: [(String, String)] = [
+            ("change of room:", "Změna místnosti:"),
+            ("room change:", "Změna místnosti:"),
+            ("substitution:", "Suplování:"),
+            ("canceled:", "Zrušeno:"),
+            ("cancelled:", "Zrušeno:"),
+            ("removed:", "Odpadá:"),
+            ("added:", "Přidáno:"),
+            ("moved to:", "Přesunuto na:"),
+            ("replaced by:", "Nahrazeno:")
+        ]
+        for (prefix, replacement) in prefixMap where lower.hasPrefix(prefix) {
+            let suffix = String(raw.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return suffix.isEmpty ? replacement.trimmingCharacters(in: CharacterSet(charactersIn: ":")) : "\(replacement) \(suffix)"
+        }
+        return raw
+    }
+
     enum CodingKeys: String, CodingKey {
         case changeType = "ChangeType"
         case description = "Description"
@@ -236,6 +273,7 @@ private enum WidgetFetchResult {
 private func requestTimetable(_ url: URL, bearer: String) async -> WidgetFetchResult {
     var request = URLRequest(url: url)
     request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+    request.setValue("cs-CZ,cs;q=0.9", forHTTPHeaderField: "Accept-Language")
     guard let (data, response) = try? await widgetSession.data(for: request),
           let http = response as? HTTPURLResponse else {
         return .failed
@@ -282,6 +320,7 @@ private actor WidgetAuthRefresher {
         var loginReq = URLRequest(url: loginURL)
         loginReq.httpMethod = "POST"
         loginReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        loginReq.setValue("cs-CZ,cs;q=0.9", forHTTPHeaderField: "Accept-Language")
 
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-._~")
@@ -401,14 +440,14 @@ private func parseLessons(for day: Day, lookup: TimetableLookup, on baseDate: Da
         let room = selectedAtom.roomId.flatMap { lookup.rooms[$0] }
         let teacher = selectedAtom.teacherId.flatMap { lookup.teachers[$0] }
 
-        let sub = [subject?.abbrev, subject?.name, selectedAtom.change?.changeType, selectedAtom.change?.description]
+        let sub = [subject?.abbrev, subject?.name, selectedAtom.change?.displayDescription]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty } ?? "Hodina"
         let rm = (room?.abbrev.isEmpty == false ? room?.abbrev : room?.name) ?? ""
         let tc = (teacher?.name.isEmpty == false ? teacher?.name : teacher?.abbrev) ?? ""
         let caption = hour.caption.isEmpty ? "" : "\(hour.caption). hodina"
         let timeRange = "\(hour.beginTime) - \(hour.endTime)"
-        let changeDesc = selectedAtom.change?.description ?? (selectedAtom.change?.changeType != nil ? "Změna" : "")
+        let changeDesc = selectedAtom.change?.displayDescription ?? ""
 
         lessons.append(LessonInfo(
             subject: sub,
@@ -449,16 +488,40 @@ private func currentOrNextLesson(in lessons: [LessonInfo], at now: Date) -> Less
     return nil
 }
 
+struct NextSchoolDayInfo {
+    let dayLabel: String
+    let firstSubject: String
+    let startTime: String
+    let room: String
+    let lessonCount: Int
+}
+
+enum WidgetIdleState {
+    case finishedToday(nextDay: NextSchoolDayInfo?)
+    case freeDay(nextDay: NextSchoolDayInfo?)
+    case info(String)
+
+    var fallbackText: String {
+        switch self {
+        case .finishedToday: return "Konec vyučování"
+        case .freeDay: return "Dnes volno"
+        case .info(let message): return message
+        }
+    }
+}
+
 struct SimpleEntry: TimelineEntry {
     let date: Date
     let configuration: ConfigurationAppIntent
     let lesson: LessonInfo?
-    let message: String?
+    let idleState: WidgetIdleState?
 }
 
 struct Provider: AppIntentTimelineProvider {
     typealias Entry = SimpleEntry
     typealias Intent = ConfigurationAppIntent
+
+    private static let czechShortWeekdays = ["Ne", "Po", "Út", "St", "Čt", "Pá", "So"]
 
     func placeholder(in context: Context) -> SimpleEntry {
         let now = Date()
@@ -476,7 +539,7 @@ struct Provider: AppIntentTimelineProvider {
                 startDate: now.addingTimeInterval(-15 * 60),
                 endDate: now.addingTimeInterval(30 * 60)
             ),
-            message: nil
+            idleState: nil
         )
     }
 
@@ -488,41 +551,108 @@ struct Provider: AppIntentTimelineProvider {
         let now = Date()
 
         if let cached = loadCachedTimetable() {
-            let cachedLessons = lessons(on: now, in: cached, lookup: TimetableLookup(cached))
+            let lookup = TimetableLookup(cached)
+            let cachedLessons = lessons(on: now, in: cached, lookup: lookup)
             if let lesson = currentOrNextLesson(in: cachedLessons, at: now) {
-                return SimpleEntry(date: now, configuration: configuration, lesson: lesson, message: nil)
+                return SimpleEntry(date: now, configuration: configuration, lesson: lesson, idleState: nil)
+            }
+            if !cachedLessons.isEmpty {
+                let nextDay = nextSchoolDay(after: now, in: cached, lookup: lookup)
+                return currentEntry(for: cachedLessons, at: now, nextDay: nextDay, configuration: configuration)
             }
         }
 
         let (resOpt, msg) = await fetchTimetableResponse()
         guard let res = resOpt else {
-            return SimpleEntry(date: now, configuration: configuration, lesson: nil, message: msg ?? "Žádné hodiny")
+            return SimpleEntry(date: now, configuration: configuration, lesson: nil, idleState: .info(msg ?? "Žádné hodiny"))
         }
-        let todayLessons = lessons(on: now, in: res, lookup: TimetableLookup(res))
-        return currentEntry(for: todayLessons, at: now, configuration: configuration)
+        let lookup = TimetableLookup(res)
+        let todayLessons = lessons(on: now, in: res, lookup: lookup)
+        let nextDay = nextSchoolDay(after: now, in: res, lookup: lookup)
+        return currentEntry(for: todayLessons, at: now, nextDay: nextDay, configuration: configuration)
     }
 
-    private func currentEntry(for lessons: [LessonInfo], at now: Date, configuration: ConfigurationAppIntent) -> SimpleEntry {
+    private func nextSchoolDay(after referenceDate: Date, in response: TimetableResponse, lookup: TimetableLookup) -> NextSchoolDayInfo? {
+        let calendar = Calendar.current
+        let futureDays = response.days
+            .compactMap { day -> (day: Day, date: Date)? in
+                guard let d = parseDateFromDay(day.date),
+                      !calendar.isDate(d, inSameDayAs: referenceDate),
+                      d > referenceDate else { return nil }
+                return (day, d)
+            }
+            .sorted { $0.date < $1.date }
+
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: referenceDate)
+
+        for candidate in futureDays {
+            let dayLessons = parseLessons(for: candidate.day, lookup: lookup, on: candidate.date)
+            guard let first = dayLessons.first else { continue }
+
+            let dayLabel: String
+            if let tomorrow, calendar.isDate(candidate.date, inSameDayAs: tomorrow) {
+                dayLabel = "Zítra"
+            } else {
+                let weekdayIndex = max(0, min(6, calendar.component(.weekday, from: candidate.date) - 1))
+                let dayNum = calendar.component(.day, from: candidate.date)
+                let monthNum = calendar.component(.month, from: candidate.date)
+                dayLabel = "\(Self.czechShortWeekdays[weekdayIndex]) \(dayNum). \(monthNum)."
+            }
+
+            let startTime = first.timeRange
+                .split(separator: "-")
+                .first
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+
+            return NextSchoolDayInfo(
+                dayLabel: dayLabel,
+                firstSubject: first.subject,
+                startTime: startTime,
+                room: first.room,
+                lessonCount: dayLessons.count
+            )
+        }
+
+        return nil
+    }
+
+    private func currentEntry(
+        for lessons: [LessonInfo],
+        at now: Date,
+        nextDay: NextSchoolDayInfo?,
+        configuration: ConfigurationAppIntent
+    ) -> SimpleEntry {
         if let lesson = currentOrNextLesson(in: lessons, at: now) {
-            return SimpleEntry(date: now, configuration: configuration, lesson: lesson, message: nil)
+            return SimpleEntry(date: now, configuration: configuration, lesson: lesson, idleState: nil)
         }
-        return SimpleEntry(date: now, configuration: configuration, lesson: nil, message: lessons.isEmpty ? "Dnes volno" : "Konec vyučování")
+        return SimpleEntry(
+            date: now,
+            configuration: configuration,
+            lesson: nil,
+            idleState: lessons.isEmpty ? .freeDay(nextDay: nextDay) : .finishedToday(nextDay: nextDay)
+        )
     }
 
-    private func appendTransitions(for lessons: [LessonInfo], after now: Date, configuration: ConfigurationAppIntent, to entries: inout [SimpleEntry]) {
+    private func appendTransitions(
+        for lessons: [LessonInfo],
+        after now: Date,
+        nextDay: NextSchoolDayInfo?,
+        configuration: ConfigurationAppIntent,
+        to entries: inout [SimpleEntry]
+    ) {
         for (idx, lesson) in lessons.enumerated() {
             if let start = lesson.startDate, start > now {
                 var ongoingLesson = lesson
                 ongoingLesson.isNow = true
-                entries.append(SimpleEntry(date: start, configuration: configuration, lesson: ongoingLesson, message: nil))
+                entries.append(SimpleEntry(date: start, configuration: configuration, lesson: ongoingLesson, idleState: nil))
             }
             if let end = lesson.endDate, end > now {
                 if idx + 1 < lessons.count {
                     var nextLesson = lessons[idx + 1]
                     nextLesson.isNow = false
-                    entries.append(SimpleEntry(date: end, configuration: configuration, lesson: nextLesson, message: nil))
+                    entries.append(SimpleEntry(date: end, configuration: configuration, lesson: nextLesson, idleState: nil))
                 } else {
-                    entries.append(SimpleEntry(date: end, configuration: configuration, lesson: nil, message: "Konec vyučování"))
+                    entries.append(SimpleEntry(date: end, configuration: configuration, lesson: nil, idleState: .finishedToday(nextDay: nextDay)))
                 }
             }
         }
@@ -533,15 +663,16 @@ struct Provider: AppIntentTimelineProvider {
         let now = Date()
 
         guard let response = responseOpt else {
-            let entry = SimpleEntry(date: now, configuration: configuration, lesson: nil, message: errorMsg ?? "Žádné hodiny")
+            let entry = SimpleEntry(date: now, configuration: configuration, lesson: nil, idleState: .info(errorMsg ?? "Žádné hodiny"))
             return Timeline(entries: [entry], policy: .after(now.addingTimeInterval(30 * 60)))
         }
 
         let lookup = TimetableLookup(response)
         let todayLessons = lessons(on: now, in: response, lookup: lookup)
+        let nextAfterToday = nextSchoolDay(after: now, in: response, lookup: lookup)
 
-        var entries = [currentEntry(for: todayLessons, at: now, configuration: configuration)]
-        appendTransitions(for: todayLessons, after: now, configuration: configuration, to: &entries)
+        var entries = [currentEntry(for: todayLessons, at: now, nextDay: nextAfterToday, configuration: configuration)]
+        appendTransitions(for: todayLessons, after: now, nextDay: nextAfterToday, configuration: configuration, to: &entries)
 
         let futureDays = response.days
             .compactMap { day -> (day: Day, date: Date)? in
@@ -554,18 +685,19 @@ struct Provider: AppIntentTimelineProvider {
 
         for futureDay in futureDays.prefix(2) {
             let futureLessons = parseLessons(for: futureDay.day, lookup: lookup, on: futureDay.date)
+            let nextAfterFuture = nextSchoolDay(after: futureDay.date, in: response, lookup: lookup)
             if var firstLesson = futureLessons.first {
                 if let morningDate = Calendar.current.date(bySettingHour: 6, minute: 0, second: 0, of: futureDay.date),
                    morningDate > now {
                     firstLesson.isNow = false
-                    entries.append(SimpleEntry(date: morningDate, configuration: configuration, lesson: firstLesson, message: nil))
+                    entries.append(SimpleEntry(date: morningDate, configuration: configuration, lesson: firstLesson, idleState: nil))
                 }
 
-                appendTransitions(for: futureLessons, after: now, configuration: configuration, to: &entries)
+                appendTransitions(for: futureLessons, after: now, nextDay: nextAfterFuture, configuration: configuration, to: &entries)
             } else {
                 let dayStart = Calendar.current.startOfDay(for: futureDay.date)
                 if dayStart > now {
-                    entries.append(SimpleEntry(date: dayStart, configuration: configuration, lesson: nil, message: "Dnes volno"))
+                    entries.append(SimpleEntry(date: dayStart, configuration: configuration, lesson: nil, idleState: .freeDay(nextDay: nextAfterFuture)))
                 }
             }
         }
@@ -610,6 +742,10 @@ struct BakiTimetableWidgetEntryView: View {
     @Environment(\.widgetFamily) var family
     var entry: Provider.Entry
 
+    private var idleState: WidgetIdleState {
+        entry.idleState ?? .info("Žádné hodiny")
+    }
+
     var body: some View {
         switch family {
         case .accessoryCircular:
@@ -641,8 +777,7 @@ struct BakiTimetableWidgetEntryView: View {
                     }
                 }
             } else {
-                Text("—")
-                    .font(.headline)
+                idleCircularView(idleState)
             }
 
         case .accessoryInline:
@@ -656,7 +791,7 @@ struct BakiTimetableWidgetEntryView: View {
                     Text("Příští: \(lesson.subject)\(roomStr)")
                 }
             } else {
-                Text(entry.message ?? "Žádné hodiny")
+                idleInlineView(idleState)
             }
 
         case .accessoryCorner:
@@ -686,7 +821,7 @@ struct BakiTimetableWidgetEntryView: View {
                         }
                     }
             } else {
-                Text("—")
+                idleCornerView(idleState)
             }
 
         default:
@@ -789,15 +924,211 @@ struct BakiTimetableWidgetEntryView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Rozvrh")
-                        .font(.caption2)
+                idleRectangularView(idleState)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func idleRectangularView(_ state: WidgetIdleState) -> some View {
+        switch state {
+        case .finishedToday(let nextDay):
+            statusIdleRectangularView(
+                icon: "checkmark.circle.fill",
+                tint: .green,
+                activeHeader: "Konec vyučování",
+                emptyHeader: "Hotovo pro dnešek",
+                emptyTitle: "Konec vyučování",
+                emptySubtitle: "Žádné další hodiny",
+                nextDay: nextDay
+            )
+        case .freeDay(let nextDay):
+            statusIdleRectangularView(
+                icon: "sun.max.fill",
+                tint: .orange,
+                activeHeader: "Dnes volno",
+                emptyHeader: "Volný den",
+                emptyTitle: "Dnes volno",
+                emptySubtitle: "Žádné hodiny",
+                nextDay: nextDay
+            )
+        case .info(let message):
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Image(systemName: "calendar.badge.exclamationmark")
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                    Text(entry.message ?? "Žádné hodiny")
-                        .font(.subheadline)
-                        .fontWeight(.semibold)
+                    Text("Rozvrh")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Text(message)
+                    .font(.system(size: 14, weight: .semibold))
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.85)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private func statusIdleRectangularView(
+        icon: String,
+        tint: Color,
+        activeHeader: String,
+        emptyHeader: String,
+        emptyTitle: String,
+        emptySubtitle: String,
+        nextDay: NextSchoolDayInfo?
+    ) -> some View {
+        if let next = nextDay {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Image(systemName: icon)
+                        .font(.system(size: 11))
+                        .foregroundStyle(tint)
+                    Text(activeHeader)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(tint)
+                        .lineLimit(1)
+                        .widgetAccentable()
+
+                    Spacer(minLength: 4)
+
+                    Text(next.dayLabel)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text(next.firstSubject)
+                        .font(.system(size: 16, weight: .bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+
+                    if !next.room.isEmpty {
+                        Text(next.room)
+                            .font(.system(size: 10, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.accentColor.opacity(0.22))
+                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if !next.startTime.isEmpty {
+                        Text(next.startTime)
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.primary)
+                    }
+                }
+
+                HStack {
+                    Text("První hodina")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(next.lessonCount) hod.")
+                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Image(systemName: icon)
+                        .font(.system(size: 11))
+                        .foregroundStyle(tint)
+                    Text(emptyHeader)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(tint)
+                        .widgetAccentable()
+                }
+                Text(emptyTitle)
+                    .font(.system(size: 16, weight: .bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Text(emptySubtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private func idleCircularView(_ state: WidgetIdleState) -> some View {
+        switch state {
+        case .finishedToday(let nextDay):
+            VStack(spacing: 1) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.green)
+                    .widgetAccentable()
+                Text(nextDay?.startTime.isEmpty == false ? (nextDay?.startTime ?? "") : "Hotovo")
+                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .minimumScaleFactor(0.7)
+            }
+        case .freeDay:
+            Image(systemName: "sun.max.fill")
+                .font(.system(size: 18))
+                .foregroundStyle(.orange)
+                .widgetAccentable()
+        case .info:
+            Image(systemName: "calendar")
+                .font(.system(size: 16))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func idleCornerView(_ state: WidgetIdleState) -> some View {
+        switch state {
+        case .finishedToday(let nextDay):
+            Image(systemName: "checkmark.circle.fill")
+                .font(.title3)
+                .foregroundStyle(.green)
+                .widgetAccentable()
+                .widgetLabel {
+                    if let next = nextDay, !next.startTime.isEmpty {
+                        Text("\(next.dayLabel) \(next.startTime)")
+                    } else {
+                        Text("Konec vyučování")
+                    }
+                }
+        case .freeDay:
+            Image(systemName: "sun.max.fill")
+                .font(.title3)
+                .foregroundStyle(.orange)
+                .widgetAccentable()
+                .widgetLabel {
+                    Text("Dnes volno")
+                }
+        case .info(let message):
+            Image(systemName: "calendar")
+                .font(.title3)
+                .widgetLabel {
+                    Text(message)
+                }
+        }
+    }
+
+    @ViewBuilder
+    private func idleInlineView(_ state: WidgetIdleState) -> some View {
+        switch state {
+        case .finishedToday(let nextDay):
+            if let next = nextDay, !next.startTime.isEmpty {
+                Label("Hotovo · \(next.dayLabel) \(next.startTime)", systemImage: "checkmark.circle.fill")
+            } else {
+                Label("Konec vyučování", systemImage: "checkmark.circle.fill")
+            }
+        case .freeDay:
+            Label("Dnes volno", systemImage: "sun.max.fill")
+        case .info(let message):
+            Text(message)
         }
     }
 }
@@ -808,7 +1139,9 @@ struct BakiTimetableWidget: Widget {
     var body: some WidgetConfiguration {
         AppIntentConfiguration(kind: kind, intent: ConfigurationAppIntent.self, provider: Provider()) { entry in
             BakiTimetableWidgetEntryView(entry: entry)
-                .containerBackground(.fill.tertiary, for: .widget)
+                .containerBackground(for: .widget) {
+                    widgetBackground(for: entry)
+                }
         }
         .configurationDisplayName("Příští hodina")
         .description("Příští hodina, učebna a čas z rozvrhu.")
@@ -818,6 +1151,38 @@ struct BakiTimetableWidget: Widget {
             .accessoryInline,
             .accessoryCorner
         ])
+    }
+
+    @ViewBuilder
+    private func widgetBackground(for entry: SimpleEntry) -> some View {
+        switch entry.idleState {
+        case .finishedToday:
+            LinearGradient(
+                colors: [Color.green.opacity(0.22), Color.teal.opacity(0.08)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .background(.black)
+        case .freeDay:
+            LinearGradient(
+                colors: [Color.orange.opacity(0.20), Color.yellow.opacity(0.06)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .background(.black)
+        case .info, .none:
+            if entry.lesson?.isNow == true {
+                LinearGradient(
+                    colors: [Color.green.opacity(0.16), Color.clear],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                .background(.fill.tertiary)
+            } else {
+                Color.clear
+                    .background(.fill.tertiary)
+            }
+        }
     }
 }
 
@@ -839,22 +1204,20 @@ struct BakiTimetableWidget: Widget {
             startDate: now.addingTimeInterval(-20 * 60),
             endDate: now.addingTimeInterval(25 * 60)
         ),
-        message: nil
+        idleState: nil
     )
     SimpleEntry(
         date: now.addingTimeInterval(25 * 60),
         configuration: ConfigurationAppIntent(),
-        lesson: LessonInfo(
-            subject: "Český jazyk",
-            room: "U5",
-            hourCaption: "3. hodina",
-            timeRange: "10:00 - 10:45",
-            isNow: false,
-            teacher: "Svobodová",
-            changeInfo: "",
-            startDate: now.addingTimeInterval(45 * 60),
-            endDate: now.addingTimeInterval(90 * 60)
-        ),
-        message: nil
+        lesson: nil,
+        idleState: .finishedToday(
+            nextDay: NextSchoolDayInfo(
+                dayLabel: "Zítra",
+                firstSubject: "Český jazyk",
+                startTime: "07:55",
+                room: "302",
+                lessonCount: 6
+            )
+        )
     )
 }

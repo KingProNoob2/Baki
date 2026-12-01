@@ -119,6 +119,7 @@ func (c *Client) tokenRequest(ctx context.Context, form url.Values) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept-Language", "cs-CZ,cs;q=0.9")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
@@ -170,6 +171,7 @@ func (c *Client) get(ctx context.Context, path, method string, out any) error {
 			return 0, nil, err
 		}
 		req.Header.Set("Authorization", "Bearer "+c.bearer)
+		req.Header.Set("Accept-Language", "cs-CZ,cs;q=0.9")
 		resp, err := c.http.Do(req)
 		if err != nil {
 			return 0, nil, err

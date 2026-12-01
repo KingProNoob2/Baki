@@ -18,6 +18,12 @@ struct MacAbsenceView: View {
     @State private var reloadToken = 0
     @State private var mode: Mode = SavedMode.load("absence", default: .days)
 
+    init() {
+        let cached = BakiClient.shared.cachedAbsence()
+        _response = State(initialValue: cached)
+        _loaded = State(initialValue: cached != nil)
+    }
+
     private var days: [AbsenceDay] { response?.nonEmptyDays ?? [] }
     private var subjects: [SubjectAbsence] { response?.sortedSubjects ?? [] }
     private var threshold: Double? { response?.percentageThreshold }

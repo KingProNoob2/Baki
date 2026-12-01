@@ -5,12 +5,18 @@ import SwiftUI
 /// in the detail column.
 struct MacCertificateView: View {
     @Environment(MacDetailModel.self) private var detail
-    @State private var terms: [CertificateTerm] = []
+    @State private var terms: [CertificateTerm]
     @State private var isLoading = false
-    @State private var loaded = false
+    @State private var loaded: Bool
     @State private var loadFailed = false
     @State private var reloadToken = 0
     @State private var selection: String?
+
+    init() {
+        let cached = BakiClient.shared.cachedFinalMarks()
+        _terms = State(initialValue: cached ?? [])
+        _loaded = State(initialValue: cached != nil)
+    }
 
     private var subtitle: String {
         terms.isEmpty ? "Žádné vysvědčení" : "\(terms.count) pololetí"

@@ -104,6 +104,12 @@ struct AbsenceScreen: View {
     @State private var loadFailed = false
     @State private var mode: Mode = SavedMode.load("absence", default: .days)
 
+    init() {
+        let cached = BakiClient.shared.cachedAbsence()
+        _response = State(initialValue: cached)
+        _loaded = State(initialValue: cached != nil)
+    }
+
     private var days: [AbsenceDay] { response?.nonEmptyDays ?? [] }
     private var subjects: [SubjectAbsence] { response?.sortedSubjects ?? [] }
     private var threshold: Double? { response?.percentageThreshold }

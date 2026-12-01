@@ -12,14 +12,27 @@ struct MacMarksView: View {
     }
 
     @Environment(MacDetailModel.self) private var detail
-    @State private var subjects: [SubjectMarks] = []
-    @State private var recent: [SubjectMark] = []
+    @State private var subjects: [SubjectMarks]
+    @State private var recent: [SubjectMark]
     @State private var isLoading = false
-    @State private var loaded = false
+    @State private var loaded: Bool
     @State private var loadFailed = false
     @State private var reloadToken = 0
     @State private var mode: Mode = SavedMode.load("marks", default: .subjects)
     @State private var selection: String?
+
+    init() {
+        if let cached = BakiClient.shared.cachedMarks() {
+            let sorted = cached.subjects.map { MarksLogic.sortedNewestFirst($0) }
+            _subjects = State(initialValue: sorted)
+            _recent = State(initialValue: MarksLogic.makeRecentMarks(from: sorted))
+            _loaded = State(initialValue: true)
+        } else {
+            _subjects = State(initialValue: [])
+            _recent = State(initialValue: [])
+            _loaded = State(initialValue: false)
+        }
+    }
 
     private var subtitle: String {
         let total = subjects.reduce(0) { $0 + $1.marks.count }

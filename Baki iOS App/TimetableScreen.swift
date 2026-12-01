@@ -44,15 +44,23 @@ enum TimetableLogic {
         return calendar.dateInterval(of: .weekOfYear, for: shifted)
     }
 
+    @MainActor
     static func initialWeeks() -> [Int: TimetableResponse] {
-        guard let cached = CredentialStorage.cachedTimetable else { return [:] }
-        for offset in [0, 1] {
-            if let week = weekInterval(for: offset),
-               cached.days.contains(where: { BakiDate.parse($0.date).map(week.contains) == true }) {
-                return [offset: cached]
+        var result: [Int: TimetableResponse] = [:]
+        for offset in weekRange {
+            guard let week = weekInterval(for: offset),
+                  let cached = BakiClient.shared.cachedTimetable(for: week.start) else { continue }
+            result[offset] = cached
+        }
+        if result.isEmpty, let cached = CredentialStorage.cachedTimetable {
+            for offset in [0, 1] {
+                if let week = weekInterval(for: offset),
+                   cached.days.contains(where: { BakiDate.parse($0.date).map(week.contains) == true }) {
+                    return [offset: cached]
+                }
             }
         }
-        return [:]
+        return result
     }
 
     static func weekRangeText(for offset: Int) -> String? {
@@ -130,9 +138,14 @@ struct TimetableScreen: View {
     @State private var dayScrollPosition = ScrollPosition(id: TimetableLogic.todayWeekday)
     @State private var dayHeights: [Int: CGFloat] = [:]
     @State private var calendarScrollPosition = ScrollPosition(id: TimetableLogic.todayWeekday)
-    @State private var calendarHeights: [Int: CGFloat] = [:]
+    @AppStorage("timetable.calendarHourHeight") private var calendarStoredHourHeight: Double = TimetableCalendarLayout.defaultHourHeight
+    @State private var calendarLiveHourHeight: CGFloat?
     @State private var calendarViewportHeight: CGFloat = 0
     @State private var scrollContainerSize: CGSize = .zero
+
+    private var calendarHourHeight: CGFloat {
+        TimetableCalendarLayout.clampedHourHeight(calendarLiveHourHeight ?? CGFloat(calendarStoredHourHeight))
+    }
     @State private var expandedViewportHeight: CGFloat = 0
     @State private var weeks: [Int: TimetableResponse] = TimetableLogic.initialWeeks()
     @State private var weekVersions: [Int: Int] = [:]
@@ -666,24 +679,19 @@ struct TimetableScreen: View {
     }
 
     private func calendarView(days: [Day], timetable: TimetableResponse?, now: Date) -> some View {
-        let activeWeekday = days.contains { $0.dayOfWeek == selectedWeekday } ? selectedWeekday : days[0].dayOfWeek
-        let currentWeekOffset = weekOffset
+        let activeDay = days.first { $0.dayOfWeek == selectedWeekday } ?? days[0]
+        let activeWeekday = activeDay.dayOfWeek
         let version = weekVersions[weekOffset] ?? 0
         let minuteBucket = Int(now.timeIntervalSinceReferenceDate / 60)
-        let minVisibleHeight: CGFloat? = calendarViewportHeight > 74 ? calendarViewportHeight - 74 : nil
-        let measuredHeight = calendarHeights[activeWeekday]
-        let pagerHeight: CGFloat? = {
-            switch (measuredHeight, minVisibleHeight) {
-            case let (measured?, minHeight?):
-                return max(measured, minHeight)
-            case let (measured?, nil):
-                return measured
-            case let (nil, minHeight?):
-                return minHeight
-            case (nil, nil):
-                return nil
-            }
-        }()
+        let headerAndSpacing: CGFloat = 30
+        let activeTimelineHeight = TimetableCalendarLayout.timelineHeight(
+            for: activeDay,
+            timetable: timetable,
+            hourHeight: calendarHourHeight
+        )
+        let activeContentHeight: CGFloat = activeTimelineHeight.map { headerAndSpacing + $0 } ?? 92
+        let minVisibleHeight: CGFloat = calendarViewportHeight > 74 ? calendarViewportHeight - 74 : 0
+        let pagerHeight = max(activeContentHeight, minVisibleHeight)
 
         return ScrollView(.vertical) {
             ScrollView(.horizontal, showsIndicators: false) {
@@ -696,23 +704,15 @@ struct TimetableScreen: View {
                             version: version,
                             minuteBucket: minuteBucket,
                             usesDuoSplit: usesDuoSplit,
-                            selectedLessonID: resolved?.day.id == day.id ? resolved?.atom.id : nil
+                            selectedLessonID: resolved?.day.id == day.id ? resolved?.atom.id : nil,
+                            hourHeight: calendarHourHeight
                         ) {
                             calendarDayColumn(day, timetable: timetable, now: now)
                         }
                         .equatable()
                         .fixedSize(horizontal: false, vertical: true)
-                        .onGeometryChange(for: DayPageGeometry.self) { [currentWeekOffset] proxy in
-                            DayPageGeometry(
-                                weekOffset: currentWeekOffset,
-                                height: proxy.size.width > 100 ? proxy.size.height : 0
-                            )
-                        } action: { geo in
-                            if geo.weekOffset == weekOffset, geo.height > 0,
-                               abs((calendarHeights[day.dayOfWeek] ?? 0) - geo.height) > 0.5 {
-                                calendarHeights[day.dayOfWeek] = geo.height
-                            }
-                        }
+                        .frame(maxHeight: pagerHeight, alignment: .top)
+                        .clipped()
                         .containerRelativeFrame(.horizontal)
                     }
                 }
@@ -721,9 +721,10 @@ struct TimetableScreen: View {
             .scrollTargetBehavior(.viewAligned(limitBehavior: .always))
             .scrollPosition($calendarScrollPosition)
             .frame(height: pagerHeight, alignment: .top)
+            .clipped()
             .duoClipHorizontalPager()
             .padding(.top, 8)
-            .padding(.bottom, 64)
+            .padding(.bottom, 56)
         }
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.height
@@ -790,7 +791,8 @@ struct TimetableScreen: View {
                 day: day,
                 timetable: timetable,
                 now: now,
-                selectedAtomID: resolvedSelection?.day.id == day.id ? resolvedSelection?.atom.id : nil
+                selectedAtomID: resolvedSelection?.day.id == day.id ? resolvedSelection?.atom.id : nil,
+                liveHourHeightBinding: $calendarLiveHourHeight
             ) { event, blockView in
                 if usesDuoSplit {
                     Button {
@@ -953,9 +955,17 @@ enum TimetableCalendarLayout {
     static let minHourHeight: CGFloat = 44
     static let maxHourHeight: CGFloat = 168
     static let defaultHourHeight: Double = 88
+    static let verticalInset: CGFloat = 8
 
     static func clampedHourHeight(_ value: CGFloat) -> CGFloat {
         min(maxHourHeight, max(minHourHeight, value))
+    }
+
+    static func timelineHeight(for day: Day, timetable: TimetableResponse?, hourHeight: CGFloat) -> CGFloat? {
+        let events = events(for: day, timetable: timetable)
+        guard !events.isEmpty else { return nil }
+        let bounds = bounds(for: events)
+        return CGFloat(bounds.endMinutes - bounds.startMinutes) / 60 * hourHeight + verticalInset * 2
     }
 
     private static let subjectPalette: [Color] = [
@@ -1231,19 +1241,32 @@ struct TimetableCalendarDayView<BlockWrapper: View>: View {
     let timetable: TimetableResponse?
     let now: Date
     var selectedAtomID: String? = nil
+    var liveHourHeightBinding: Binding<CGFloat?>? = nil
     @ViewBuilder let blockWrapper: (TimetableCalendarEvent, TimetableCalendarBlockView) -> BlockWrapper
 
     @AppStorage("timetable.calendarHourHeight") private var storedHourHeight: Double = TimetableCalendarLayout.defaultHourHeight
     @State private var pinchStartHourHeight: CGFloat?
-    @State private var liveHourHeight: CGFloat?
+    @State private var localLiveHourHeight: CGFloat?
     @State private var suppressBlockTaps = false
     @State private var tapCooldownTask: Task<Void, Never>?
 
     private let gutterWidth: CGFloat = 36
-    private let verticalInset: CGFloat = 8
+    private var verticalInset: CGFloat { TimetableCalendarLayout.verticalInset }
+
+    private var activeLiveHourHeight: CGFloat? {
+        liveHourHeightBinding?.wrappedValue ?? localLiveHourHeight
+    }
+
+    private func setLiveHourHeight(_ value: CGFloat?) {
+        if let liveHourHeightBinding {
+            liveHourHeightBinding.wrappedValue = value
+        } else {
+            localLiveHourHeight = value
+        }
+    }
 
     private var hourHeight: CGFloat {
-        TimetableCalendarLayout.clampedHourHeight(liveHourHeight ?? CGFloat(storedHourHeight))
+        TimetableCalendarLayout.clampedHourHeight(activeLiveHourHeight ?? CGFloat(storedHourHeight))
     }
 
     private var magnifyGesture: some Gesture {
@@ -1258,11 +1281,11 @@ struct TimetableCalendarDayView<BlockWrapper: View>: View {
                 if pinchStartHourHeight == nil {
                     pinchStartHourHeight = base
                 }
-                liveHourHeight = TimetableCalendarLayout.clampedHourHeight(base * value.magnification)
+                setLiveHourHeight(TimetableCalendarLayout.clampedHourHeight(base * value.magnification))
             }
             .onEnded { _ in
-                storedHourHeight = Double(TimetableCalendarLayout.clampedHourHeight(liveHourHeight ?? hourHeight))
-                liveHourHeight = nil
+                storedHourHeight = Double(TimetableCalendarLayout.clampedHourHeight(activeLiveHourHeight ?? hourHeight))
+                setLiveHourHeight(nil)
                 pinchStartHourHeight = nil
                 tapCooldownTask?.cancel()
                 tapCooldownTask = Task {
@@ -1539,7 +1562,7 @@ struct LessonDetailView: View {
                 Section {
                     Label {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(atom.isCancelled ? "Hodina odpadá" : (change.typeName ?? "Změna rozvrhu"))
+                            Text(atom.isCancelled ? "Hodina odpadá" : change.displayTypeName)
                                 .font(.headline)
                             if !change.displayDescription.isEmpty {
                                 Text(change.displayDescription)
@@ -1743,6 +1766,7 @@ private struct EquatableDayPage<Content: View>: View, Equatable {
     let minuteBucket: Int
     let usesDuoSplit: Bool
     let selectedLessonID: String?
+    var hourHeight: CGFloat = 0
     let content: () -> Content
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -1752,6 +1776,7 @@ private struct EquatableDayPage<Content: View>: View, Equatable {
             && lhs.minuteBucket == rhs.minuteBucket
             && lhs.usesDuoSplit == rhs.usesDuoSplit
             && lhs.selectedLessonID == rhs.selectedLessonID
+            && abs(lhs.hourHeight - rhs.hourHeight) < 0.5
     }
 
     var body: some View {
