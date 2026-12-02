@@ -182,6 +182,7 @@ struct MacTimetableView: View {
                         timetable: timetable,
                         now: now,
                         selectedAtomID: selectedLesson?.day.id == day.id ? selectedLesson?.atom.id : nil,
+                        absences: store.absences[weekOffset],
                         liveHourHeight: $liveHourHeight
                     ) { event, blockView in
                         Button {
@@ -207,6 +208,7 @@ struct MacTimetableView: View {
         let lessons = TimetableLogic.lessons(in: day)
         let items = TimetableLogic.lessonItems(from: lessons, in: day)
         let statuses = TimetableLogic.statuses(for: lessons, in: day, timetable: timetable, now: now)
+        let absences = store.absences[weekOffset]
 
         return Section {
             if items.isEmpty {
@@ -216,12 +218,13 @@ struct MacTimetableView: View {
             }
             ForEach(items) { item in
                 let status = statuses[item.index] ?? .none
-                LessonRow(atom: item.atom, timetable: timetable, status: status)
+                let absence = absences?.kind(of: item.atom, on: day)
+                LessonRow(atom: item.atom, timetable: timetable, status: status, absence: absence)
                     .padding(.vertical, 4)
                     .tag(item.id)
                     .listRowBackground(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(status.isActive ? Color.green.opacity(0.15) : Color.clear)
+                            .fill(LessonRow.background(isSelected: false, isActive: status.isActive, absence: absence) ?? .clear)
                             .padding(.horizontal, 6)
                     )
             }

@@ -194,7 +194,9 @@ enum TimetableLogic {
 @Observable
 final class TimetableStore {
     private(set) var weeks: [Int: TimetableResponse] = TimetableLogic.initialWeeks()
-    /// Bumped every time a week is fetched, so views showing it refresh.
+    /// Which lessons the student missed (excused, unexcused, school event…), for weeks that have started.
+    private(set) var absences: [Int: LessonAbsences] = TimetableStore.cachedAbsences()
+    /// Bumped every time a week or its absences are fetched, so views showing it refresh.
     private(set) var weekVersions: [Int: Int] = [:]
     /// Weeks whose fetch failed with no cached copy to show.
     private(set) var failedWeeks: Set<Int> = []
@@ -236,6 +238,41 @@ final class TimetableStore {
             if weeks[offset] == nil {
                 failedWeeks.insert(offset)
             }
+        }
+        await fetchAbsences(offset)
+    }
+
+    /// Absences only exist for lessons that have already happened, so future weeks are skipped.
+    private static func absenceWeekStart(_ offset: Int) -> Date? {
+        guard let start = TimetableLogic.weekInterval(for: offset)?.start, start <= Date() else { return nil }
+        return start
+    }
+
+    private static func cachedAbsences() -> [Int: LessonAbsences] {
+        guard let studentId = BakiClient.shared.cachedUser()?.studentIdForTimetable else { return [:] }
+        var result: [Int: LessonAbsences] = [:]
+        for offset in TimetableLogic.weekRange {
+            guard let start = absenceWeekStart(offset),
+                  let cached = BakiClient.shared.cachedStudentTimetableAbsence(studentId: studentId, weekStart: start) else { continue }
+            result[offset] = LessonAbsences(cached)
+        }
+        return result
+    }
+
+    /// Failures are ignored: the timetable is still usable without the absence marks.
+    private func fetchAbsences(_ offset: Int) async {
+        guard let start = Self.absenceWeekStart(offset),
+              let studentId = await BakiClient.shared.resolveStudentIdForTimetable(),
+              let response = try? await BakiClient.shared.fetchStudentTimetableAbsence(
+                  studentId: studentId,
+                  from: start,
+                  to: AbsenceTimetableLogic.weekEndDate(for: start)
+              ),
+              !Task.isCancelled else { return }
+        let lookup = LessonAbsences(response)
+        if absences[offset] != lookup {
+            absences[offset] = lookup
+            weekVersions[offset, default: 0] += 1
         }
     }
 
@@ -437,7 +474,7 @@ struct TimetableScreen: View {
                 reload: { await store.retryWeek(weekOffset) }
             ) { days in
                 if mode == .week {
-                    lessonList(days: days, timetable: timetable, now: now, selectedID: selectedID) {
+                    lessonList(days: days, timetable: timetable, now: now, selectedID: selectedID, absences: store.absences[weekOffset]) {
                         await store.fetchWeek(weekOffset)
                     }
                 } else if mode == .calendar {
@@ -486,6 +523,7 @@ struct TimetableScreen: View {
         timetable: TimetableResponse?,
         now: Date?,
         selectedID: LessonSelection?,
+        absences: LessonAbsences? = nil,
         refresh: @escaping () async -> Void
     ) -> some View {
         ScrollViewReader { proxy in
@@ -502,11 +540,12 @@ struct TimetableScreen: View {
                         ForEach(TimetableLogic.lessonItems(from: lessons, in: day)) { item in
                             let lesson = SelectedLesson(day: day, atom: item.atom, timetable: timetable)
                             let status = statuses[item.index] ?? .none
+                            let absence = absences?.kind(of: item.atom, on: day)
                             LessonLink(lesson: lesson, select: selectLesson) {
-                                LessonRow(atom: item.atom, timetable: timetable, status: status)
+                                LessonRow(atom: item.atom, timetable: timetable, status: status, absence: absence)
                                     .contentShape(Rectangle())
                             }
-                            .listRowBackground(LessonRow.background(isSelected: lesson.id == selectedID, isActive: status.isActive))
+                            .listRowBackground(LessonRow.background(isSelected: lesson.id == selectedID, isActive: status.isActive, absence: absence))
                         }
                     } header: {
                         if now == nil {
@@ -567,7 +606,7 @@ struct TimetableScreen: View {
                             usesDuoSplit: duoSplit.isActive,
                             selectedLessonID: selectedID?.dayID == day.id ? selectedID?.atomID : nil
                         ) {
-                            dayCardColumn(day, timetable: timetable, now: now, selectedID: selectedID)
+                            dayCardColumn(day, timetable: timetable, now: now, selectedID: selectedID, absences: store.absences[weekOffset])
                                 .padding(.horizontal, 8)
                         }
                         .equatable()
@@ -618,7 +657,7 @@ struct TimetableScreen: View {
         .modifier(dayPagerSync(days: days))
     }
 
-    private func dayCardColumn(_ day: Day, timetable: TimetableResponse?, now: Date, selectedID: LessonSelection?) -> some View {
+    private func dayCardColumn(_ day: Day, timetable: TimetableResponse?, now: Date, selectedID: LessonSelection?, absences: LessonAbsences?) -> some View {
         let lessons = TimetableLogic.lessons(in: day)
         let statuses = TimetableLogic.statuses(for: lessons, in: day, timetable: timetable, now: now)
         let items = TimetableLogic.lessonItems(from: lessons, in: day)
@@ -638,9 +677,10 @@ struct TimetableScreen: View {
                     ForEach(items) { item in
                         let lesson = SelectedLesson(day: day, atom: item.atom, timetable: timetable)
                         let status = statuses[item.index] ?? .none
+                        let absence = absences?.kind(of: item.atom, on: day)
                         LessonLink(lesson: lesson, select: selectLesson) {
                             HStack(spacing: 8) {
-                                LessonRow(atom: item.atom, timetable: timetable, status: status)
+                                LessonRow(atom: item.atom, timetable: timetable, status: status, absence: absence)
                                 if !duoSplit.isActive {
                                     Image(systemName: "chevron.right")
                                         .font(.footnote.weight(.semibold))
@@ -653,7 +693,7 @@ struct TimetableScreen: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .background(LessonRow.background(isSelected: lesson.id == selectedID, isActive: status.isActive) ?? .clear)
+                        .background(LessonRow.background(isSelected: lesson.id == selectedID, isActive: status.isActive, absence: absence) ?? .clear)
 
                         if item.index < items.count - 1 {
                             Divider()
@@ -756,6 +796,7 @@ struct TimetableScreen: View {
                 timetable: timetable,
                 now: now,
                 selectedAtomID: selectedID?.dayID == day.id ? selectedID?.atomID : nil,
+                absences: store.absences[weekOffset],
                 liveHourHeight: $calendarLiveHourHeight
             ) { event, blockView in
                 LessonLink(lesson: SelectedLesson(day: day, atom: event.atom, timetable: timetable), select: selectLesson) {
@@ -892,18 +933,23 @@ struct LessonRow: View {
     var teacher: Teacher? = nil
     let hour: Hour?
     var status: LessonStatus = .none
+    /// The student's absence in this lesson, if any.
+    var absence: AbsenceKind? = nil
 
     private var tint: Color {
-        if atom.isCancelled { return .gray }
         if status.isActive { return .green }
+        if let absence { return absence.color }
+        if atom.isCancelled { return .gray }
         if atom.change != nil { return .orange }
         return .blue
     }
 
-    /// List row background: the Duo selection, else green for the running lesson.
-    static func background(isSelected: Bool, isActive: Bool) -> Color? {
+    /// List row background: the Duo selection, else green for the running lesson, else a light
+    /// tint in the absence's color.
+    static func background(isSelected: Bool, isActive: Bool, absence: AbsenceKind? = nil) -> Color? {
         if isSelected { return Color.accentColor.opacity(0.14) }
-        return isActive ? Color.green.opacity(0.18) : nil
+        if isActive { return Color.green.opacity(0.18) }
+        return absence?.color.opacity(0.12)
     }
 
     var body: some View {
@@ -975,7 +1021,8 @@ struct LessonRow: View {
             }
         }
         .bakiRow()
-        .opacity(status == .past ? 0.5 : 1)
+        // Absences are what a past lesson is looked up for, so they stay readable.
+        .opacity(status == .past ? (absence == nil ? 0.5 : 0.85) : 1)
     }
 
     private var lessonInfo: String? {
@@ -999,20 +1046,29 @@ struct LessonRow: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
         case .none, .past:
-            EmptyView()
+            if let absence {
+                Label(absence.lessonTitle, systemImage: absence.systemImage)
+                    .labelStyle(.titleAndIcon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(absence.color)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(absence.color.opacity(0.16), in: Capsule())
+            }
         }
     }
 }
 
 extension LessonRow {
-    init(atom: Atom, timetable: TimetableResponse?, status: LessonStatus = .none) {
+    init(atom: Atom, timetable: TimetableResponse?, status: LessonStatus = .none, absence: AbsenceKind? = nil) {
         self.init(
             atom: atom,
             subject: timetable?.subject(id: atom.subjectId),
             room: timetable?.room(id: atom.roomId),
             teacher: timetable?.teacher(id: atom.teacherId),
             hour: timetable?.hour(id: atom.hourId),
-            status: status
+            status: status,
+            absence: absence
         )
     }
 }
@@ -1311,6 +1367,8 @@ struct TimetableCalendarDayView<BlockWrapper: View>: View {
     let timetable: TimetableResponse?
     let now: Date
     var selectedAtomID: String? = nil
+    /// Lessons the student missed get the absence's color.
+    var absences: LessonAbsences? = nil
     /// The hour height while pinching; the screen owns it so it can size its pager to match.
     @Binding var liveHourHeight: CGFloat?
     @ViewBuilder let blockWrapper: (TimetableCalendarEvent, TimetableCalendarBlockView) -> BlockWrapper
@@ -1449,7 +1507,10 @@ struct TimetableCalendarDayView<BlockWrapper: View>: View {
                             teacher: timetable?.teacher(id: event.atom.teacherId),
                             room: timetable?.room(id: event.atom.roomId),
                             status: status,
-                            tint: TimetableCalendarLayout.tint(for: event.atom, subject: subject, status: status),
+                            tint: status.isActive
+                                ? TimetableCalendarLayout.tint(for: event.atom, subject: subject, status: status)
+                                : absences?.kind(of: event.atom, on: day)?.color
+                                    ?? TimetableCalendarLayout.tint(for: event.atom, subject: subject, status: status),
                             blockHeight: height,
                             isSelected: selectedAtomID == event.atom.id
                         )

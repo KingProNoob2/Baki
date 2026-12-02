@@ -63,6 +63,48 @@ enum AbsenceKind: CaseIterable {
     }
 }
 
+extension AbsenceKind {
+    /// The kind of a per-lesson record from `/timetable/student`; nil when the student was present
+    /// ("NoAbsent") or the type is unknown.
+    init?(absentType: String?) {
+        switch absentType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "absentok": self = .ok
+        case "absentmiss": self = .missed
+        case "absent": self = .unsolved
+        case "absentlate": self = .late
+        case "absentsoon": self = .soon
+        case "absentschool": self = .school
+        case "distanceteaching": self = .distanceTeaching
+        default: return nil
+        }
+    }
+
+    /// Label for a single lesson in the timetable, e.g. "Omluveno".
+    var lessonTitle: String { shortTitle.capitalizedFirst }
+}
+
+/// Attendance of each lesson in one week, keyed by day and hour.
+struct LessonAbsences: Equatable, Sendable {
+    private var kinds: [String: AbsenceKind] = [:]
+
+    init(_ response: StudentTimetableAbsenceResponse) {
+        for day in response.days {
+            guard let dayKey = BakiDate.dayString(of: day.date) else { continue }
+            for record in day.absences {
+                guard let hourId = record.hourId, let kind = AbsenceKind(absentType: record.absentType) else { continue }
+                kinds[Self.key(dayKey, hourId)] = kind
+            }
+        }
+    }
+
+    func kind(of atom: Atom, on day: Day) -> AbsenceKind? {
+        guard let dayKey = BakiDate.dayString(of: day.date) else { return nil }
+        return kinds[Self.key(dayKey, atom.hourId)]
+    }
+
+    private static func key(_ day: String, _ hourId: Int) -> String { "\(day)|\(hourId)" }
+}
+
 extension AbsenceResponse {
     var nonEmptyDays: [AbsenceDay] {
         (absences ?? [])
