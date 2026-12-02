@@ -1,8 +1,21 @@
 import SwiftUI
 
 struct TimetableScreen: View {
+    private enum Mode: String {
+        case day = "Den"
+        case week = "Týden"
+
+        var systemImage: String {
+            switch self {
+            case .day: return "calendar.day.timeline.left"
+            case .week: return "calendar"
+            }
+        }
+    }
+
     private static let weekRange = -10...10
 
+    @AppStorage("savedMode_timetable") private var storedMode: String = Mode.day.rawValue
     @State private var weekOffset = Self.todayWeekOffset
     @State private var weeks: [Int: TimetableResponse] = Self.initialWeeks()
     @State private var loadedWeeks: Set<Int> = []
@@ -10,82 +23,294 @@ struct TimetableScreen: View {
     @State private var expandedDays: Set<String> = []
     @State private var pagerSettled = false
 
-    var body: some View {
-        ZStack {
-            TabView(selection: $weekOffset) {
-                ForEach(Self.weekRange, id: \.self) { offset in
-                    weekPage(offset: offset)
-                        .tag(offset)
-                }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .opacity(pagerSettled ? 1 : 0)
+    private var mode: Mode {
+        Mode(rawValue: storedMode) ?? .day
+    }
 
-            if !pagerSettled {
-                weekPage(offset: weekOffset)
+    var body: some View {
+        Group {
+            if mode == .day {
+                currentDayView
+                    .ignoresSafeArea(edges: .top)
+            } else {
+                SettlingPager(
+                    ids: Array(Self.weekRange),
+                    selection: $weekOffset,
+                    isSettled: pagerSettled,
+                    placeholder: weekOffset
+                ) { offset in
+                    weekPage(offset: offset)
+                }
+                .task {
+                    guard !pagerSettled else { return }
+                    try? await Task.sleep(for: .milliseconds(150))
+                    pagerSettled = true
+                }
+                .task(id: weekOffset) {
+                    await loadTimetable(offset: weekOffset)
+                    for neighbour in [weekOffset + 1, weekOffset - 1]
+                    where Self.weekRange.contains(neighbour) && weeks[neighbour] == nil {
+                        await loadTimetable(offset: neighbour)
+                    }
+                }
             }
         }
         .ignoresSafeArea(edges: .bottom)
         .bakiHeader("Rozvrh")
-        .task {
-            try? await Task.sleep(for: .milliseconds(150))
-            pagerSettled = true
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    withAnimation {
+                        storedMode = (mode == .day ? Mode.week : Mode.day).rawValue
+                    }
+                } label: {
+                    Image(systemName: mode == .day ? Mode.week.systemImage : Mode.day.systemImage)
+                }
+                .accessibilityLabel(mode == .day ? "Zobrazit týdenní rozvrh" : "Zobrazit dnešní rozvrh")
+            }
         }
-        .task(id: weekOffset) {
-            await loadTimetable(offset: weekOffset)
-            for neighbour in [weekOffset + 1, weekOffset - 1]
-            where Self.weekRange.contains(neighbour) && weeks[neighbour] == nil {
-                await loadTimetable(offset: neighbour)
+        .task(id: mode) {
+            if mode == .day && !loadedWeeks.contains(Self.todayWeekOffset) {
+                await loadTimetable(offset: Self.todayWeekOffset)
             }
         }
         .refreshable {
-            await loadTimetable(offset: weekOffset)
+            let targetOffset = mode == .day ? Self.todayWeekOffset : weekOffset
+            await loadTimetable(offset: targetOffset)
         }
     }
 
-    private func weekPage(offset: Int) -> some View {
-        weekPageContent(offset: offset)
-            .ignoresSafeArea(edges: .top)
+    private func loadErrorView(offset: Int) -> some View {
+        WatchErrorView(message: "Rozvrh se nepodařilo načíst") {
+            failedWeeks.remove(offset)
+            loadedWeeks.remove(offset)
+            Task { await loadTimetable(offset: offset) }
+        }
+    }
+
+    // MARK: Day mode
+
+    @ViewBuilder
+    private var currentDayView: some View {
+        let offset = Self.todayWeekOffset
+        let timetable = weeks[offset]
+
+        if timetable == nil && !loadedWeeks.contains(offset) {
+            DayTimetableSkeleton()
+        } else if failedWeeks.contains(offset) {
+            loadErrorView(offset: offset)
+        } else {
+            let day = currentDay(in: timetable)
+            let isToday = day.map(isDayToday) ?? false
+            let lessons = day.flatMap { timetable?.lessons(in: $0) } ?? []
+
+            TimelineView(.everyMinute) { context in
+                List {
+                    Section {
+                        if !lessons.isEmpty {
+                            ForEach(lessons) { lesson in
+                                dayLessonRow(lesson, now: context.date)
+                            }
+                        } else {
+                            Text(localizedDayOffText(for: day))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .listRowBackground(Color.clear)
+                        }
+                    } header: {
+                        dayHeader(for: day, isToday: isToday, lessonCount: lessons.count)
+                            .padding(.bottom, 4)
+                    }
+                }
+                .padding(.top, 55)
+            }
+        }
+    }
+
+    /// Today, else the first upcoming day, else the first day of the week.
+    private func currentDay(in timetable: TimetableResponse?) -> Day? {
+        guard let days = timetable?.days, !days.isEmpty else { return nil }
+        if let today = days.first(where: isDayToday) {
+            return today
+        }
+        let startOfToday = Calendar.current.startOfDay(for: Date())
+        if let upcoming = days.first(where: { day in
+            guard let date = BakiDate.parse(day.date) else { return false }
+            return date >= startOfToday
+        }) {
+            return upcoming
+        }
+        return days.first
     }
 
     @ViewBuilder
-    private func weekPageContent(offset: Int) -> some View {
+    private func dayHeader(for day: Day?, isToday: Bool, lessonCount: Int) -> some View {
+        VStack(spacing: 1) {
+            if let day {
+                let name = dayName(for: day)
+                let shortDate = BakiDate.parse(day.date).map { Self.shortDateFormatter.string(from: $0) }
+                let countText = lessonCount > 0 ? Self.lessonCountText(lessonCount) : "Volno"
+
+                Text(isToday ? "Dnes" : name)
+                    .font(.headline)
+                    .foregroundStyle(isToday ? .orange : .primary)
+
+                let subtitleParts = isToday
+                    ? ([name, shortDate, countText].compactMap { $0 })
+                    : ([shortDate, countText].compactMap { $0 })
+                Text(subtitleParts.joined(separator: " • "))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else {
+                Text("Dnes")
+                    .font(.headline)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func localizedDayOffText(for day: Day?) -> String {
+        guard let day else { return "Žádný rozvrh" }
+        if let description = day.dayDescription?.nonBlank {
+            return description
+        }
+        let dayType = day.dayType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        switch dayType {
+        case "holiday": return "Prázdniny"
+        case "celebration": return "Svátek"
+        case "directorday": return "Ředitelské volno"
+        case "weekend": return "Víkend"
+        default: return "Volno"
+        }
+    }
+
+    private func dayLessonRow(_ lesson: Lesson, now: Date) -> some View {
+        let atom = lesson.atom
+        let status = lesson.status(at: now)
+        let isCurrent = !atom.isCancelled && status == .ongoing
+        let isPast = status == .finished
+
+        let indicatorColor: Color = isCurrent
+            ? .green
+            : (atom.change != nil ? .orange : .gray.opacity(isPast ? 0.35 : 0.7))
+        let fillColor: Color = isCurrent
+            ? Color.green.opacity(0.18)
+            : (atom.change != nil ? Color.orange.opacity(0.14) : Color.gray.opacity(isPast ? 0.08 : 0.14))
+        let hourColor: Color = isCurrent
+            ? .green
+            : (atom.change != nil ? .orange : (atom.isCancelled || isPast ? .secondary : .primary))
+
+        return NavigationLink {
+            LessonDetailView(lesson: lesson)
+        } label: {
+            HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        if let subject = lesson.subject {
+                            Text(subject.displayName)
+                                .bold()
+                                .strikethrough(atom.isCancelled)
+                                .foregroundStyle(atom.isCancelled || isPast ? .secondary : .primary)
+                        } else if atom.isCancelled {
+                            Text("Odpadá")
+                                .bold()
+                                .foregroundStyle(.secondary)
+                        }
+
+                        if let room = lesson.room {
+                            Text(room.displayName)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        if isCurrent {
+                            Text("Teď")
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.green.opacity(0.25), in: Capsule())
+                                .foregroundStyle(.green)
+                        }
+                    }
+
+                    if let change = atom.change {
+                        ChangeLabel(change: change)
+                    } else if let theme = atom.theme?.nonBlank {
+                        Text(theme)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                if !lesson.hour.caption.isEmpty {
+                    Text("\(lesson.hour.caption).")
+                        .bold()
+                        .font(.system(size: 24))
+                        .foregroundStyle(hourColor)
+                }
+            }
+        }
+        .listRowBackground(
+            HStack(spacing: 4) {
+                Capsule()
+                    .fill(indicatorColor)
+                    .frame(width: 3)
+                    .padding(.vertical, 6)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(fillColor)
+            }
+        )
+    }
+
+    // MARK: Week mode
+
+    @ViewBuilder
+    private func weekPage(offset: Int) -> some View {
         let timetable = weeks[offset]
         let days = timetable?.days ?? []
 
-        if timetable == nil && !loadedWeeks.contains(offset) {
-            TimetableSkeleton()
-        } else if days.isEmpty && failedWeeks.contains(offset) {
-            WatchErrorView(message: "Rozvrh se nepodařilo načíst") {
-                failedWeeks.remove(offset)
-                loadedWeeks.remove(offset)
-                Task { await loadTimetable(offset: offset) }
-            }
-        } else {
-            List {
-                Section {
-                    if days.isEmpty {
-                        Text("Žádný rozvrh")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity)
-                            .listRowBackground(Color.clear)
-                    }
-
-                    ForEach(days) { day in
-                        dayRow(day)
-
-                        if expandedDays.contains(day.id) {
-                            lessonRows(for: day, in: timetable)
+        Group {
+            if timetable == nil && !loadedWeeks.contains(offset) {
+                TimetableSkeleton()
+            } else if failedWeeks.contains(offset) {
+                loadErrorView(offset: offset)
+            } else {
+                List {
+                    Section {
+                        if days.isEmpty {
+                            Text("Žádný rozvrh")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity)
+                                .listRowBackground(Color.clear)
                         }
+
+                        ForEach(days) { day in
+                            let lessons = timetable?.lessons(in: day) ?? []
+                            dayRow(day, lessons: lessons)
+
+                            if expandedDays.contains(day.id) {
+                                ForEach(lessons) { lesson in
+                                    weekLessonRow(lesson)
+                                }
+                            }
+                        }
+                    } header: {
+                        weekHeader(offset: offset)
+                            .padding(.bottom, 4)
                     }
-                } header: {
-                    weekHeader(offset: offset)
-                        .padding(.bottom, 4)
                 }
+                .padding(.top, 55)
             }
-            .padding(.top, 55)
         }
+        .ignoresSafeArea(edges: .top)
     }
 
     private func weekHeader(offset: Int) -> some View {
@@ -113,15 +338,14 @@ struct TimetableScreen: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func dayRow(_ day: Day) -> some View {
+    private func dayRow(_ day: Day, lessons: [Lesson]) -> some View {
         let date = BakiDate.parse(day.date)
         let isToday = isDayToday(day)
         let isExpanded = expandedDays.contains(day.id)
-        let lessonCount = day.atoms.filter { $0.subjectId != nil || $0.change != nil }.count
-        let hasChanges = day.atoms.contains { $0.change != nil }
+        let hasChanges = lessons.contains { $0.atom.change != nil }
 
         return Button {
-            withAnimation {
+            withAnimation(.easeInOut(duration: 0.25)) {
                 if isExpanded {
                     expandedDays.remove(day.id)
                 } else {
@@ -148,123 +372,96 @@ struct TimetableScreen: View {
                             Text(Self.shortDateFormatter.string(from: date))
                         }
                         Spacer(minLength: 0)
-                        Text(lessonCount > 0 ? Self.lessonCountText(lessonCount) : "Volno")
+                        Text(lessons.isEmpty ? "Volno" : Self.lessonCountText(lessons.count))
                     }
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 }
 
-                if lessonCount > 0 {
+                if !lessons.isEmpty {
                     Image(systemName: "chevron.down")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .rotationEffect(.degrees(isExpanded ? 180 : 0))
                 }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isToday ? Color.orange : Color.gray)
+                    .opacity(isExpanded ? 0.4 : 0.22)
+                    .animation(.easeInOut(duration: 0.25), value: isExpanded)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .disabled(lessonCount == 0)
-        .listRowBackground(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Self.dayAccent(isToday: isToday).opacity(isExpanded ? 0.4 : 0.22))
-        )
+        .disabled(lessons.isEmpty)
+        .listRowInsets(EdgeInsets())
+        .listRowBackground(Color.clear)
         .accessibilityHint(isExpanded ? "Skryje hodiny" : "Zobrazí hodiny")
     }
 
-    private struct LessonRowItem: Identifiable {
-        let id: String
-        let atom: Atom
-    }
+    private func weekLessonRow(_ lesson: Lesson) -> some View {
+        NavigationLink {
+            LessonDetailView(lesson: lesson)
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        if let subject = lesson.subject {
+                            Text(subject.displayName)
+                                .bold()
+                        }
+                        if let room = lesson.room {
+                            Text(room.displayName)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
 
-    @ViewBuilder
-    private func lessonRows(for day: Day, in timetable: TimetableResponse?) -> some View {
-        let items = day.atoms
-            .filter { $0.subjectId != nil || $0.change != nil }
-            .enumerated()
-            .map { index, atom in
-                LessonRowItem(id: "\(day.date)|\(index)", atom: atom)
-            }
-        ForEach(items) { item in
-            let atom = item.atom
-            let subject = timetable?.subject(id: atom.subjectId)
-            let room = timetable?.room(id: atom.roomId)
-            let hour = timetable?.hour(id: atom.hourId)
-            NavigationLink {
-                LessonDetailView(
-                    atom: atom,
-                    day: day,
-                    subject: subject,
-                    teacher: timetable?.teacher(id: atom.teacherId),
-                    room: room,
-                    hour: hour
-                )
-            } label: {
-                lessonRow(for: atom, subject: subject, room: room, hour: hour)
-            }
-            .padding(.leading, 12)
-            .listRowBackground(
-                HStack(spacing: 4) {
-                    Capsule()
-                        .fill(atom.change != nil ? Color.orange : Color.gray)
-                        .frame(width: 3)
-                        .padding(.vertical, 6)
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.gray.opacity(0.1))
+                    if let change = lesson.atom.change {
+                        ChangeLabel(change: change)
+                    } else if let theme = lesson.atom.theme?.nonBlank {
+                        Text(theme)
+                            .font(.caption2)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
-                .padding(.leading, 6)
-            )
+
+                Spacer()
+
+                if !lesson.hour.caption.isEmpty {
+                    Text("\(lesson.hour.caption).")
+                        .bold()
+                        .font(.system(size: 25))
+                }
+            }
         }
+        .padding(.leading, 12)
+        .listRowBackground(
+            HStack(spacing: 4) {
+                Capsule()
+                    .fill(lesson.atom.change != nil ? Color.orange : Color.gray)
+                    .frame(width: 3)
+                    .padding(.vertical, 6)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.gray.opacity(0.1))
+            }
+            .padding(.leading, 6)
+        )
     }
 
     private func isDayToday(_ day: Day) -> Bool {
         BakiDate.parse(day.date).map(Calendar.current.isDateInToday) ?? false
     }
 
-    private static func dayAccent(isToday: Bool) -> Color {
-        isToday ? .orange : .gray
+    private func dayName(for day: Day) -> String {
+        BakiDate.weekdayName(dayOfWeek: day.dayOfWeek, date: BakiDate.parse(day.date))
     }
 
-    @ViewBuilder
-    private func lessonRow(for atom: Atom, subject: Subject?, room: Room?, hour: Hour?) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack {
-                    if let subject = subject {
-                        Text(subject.displayName)
-                            .bold()
-                    }
-                    if let room = room {
-                        Text(room.displayName)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if let change = atom.change {
-                    HStack(spacing: 3) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 9))
-                        Text(change.displayDescription)
-                            .font(.caption2)
-                    }
-                    .foregroundStyle(.orange)
-                    .lineLimit(1)
-                } else if let theme = atom.theme?.trimmingCharacters(in: .whitespacesAndNewlines), !theme.isEmpty {
-                    Text(theme)
-                        .font(.caption2)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-            }
-
-            Spacer()
-
-            if let hour = hour, !hour.caption.isEmpty {
-                Text("\(hour.caption).")
-                    .bold()
-                    .font(.system(size: 25))
-            }
-        }
-    }
+    // MARK: Loading
 
     private func loadTimetable(offset: Int) async {
         let updatesCache = offset == Self.todayWeekOffset
@@ -275,12 +472,8 @@ struct TimetableScreen: View {
             weeks[offset] = response
             failedWeeks.remove(offset)
             loadedWeeks.insert(offset)
-        } catch is CancellationError {
-            return
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            return
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !error.isCancellation, !Task.isCancelled else { return }
             if weeks[offset] == nil {
                 failedWeeks.insert(offset)
             }
@@ -288,16 +481,10 @@ struct TimetableScreen: View {
         }
     }
 
+    /// The week the timetable opens on: this week, or next week on weekends.
     private static var todayWeekOffset: Int {
-        let weekday = (Calendar.current.component(.weekday, from: Date()) + 5) % 7 + 1
-        return weekday >= 6 ? 1 : 0
+        BakiDate.mondayFirstCalendar.isDate(BakiDate.timetableAnchorDate(), equalTo: Date(), toGranularity: .weekOfYear) ? 0 : 1
     }
-
-    private static let calendar: Calendar = {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.firstWeekday = 2
-        return calendar
-    }()
 
     private static let shortDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -307,25 +494,17 @@ struct TimetableScreen: View {
     }()
 
     private static func weekInterval(for offset: Int) -> DateInterval? {
+        let calendar = BakiDate.mondayFirstCalendar
         guard let shifted = calendar.date(byAdding: .weekOfYear, value: offset, to: Date()) else { return nil }
         return calendar.dateInterval(of: .weekOfYear, for: shifted)
     }
 
-    @MainActor
     private static func initialWeeks() -> [Int: TimetableResponse] {
         var result: [Int: TimetableResponse] = [:]
         for offset in weekRange {
             guard let week = weekInterval(for: offset),
                   let cached = BakiClient.shared.cachedTimetable(for: week.start) else { continue }
             result[offset] = cached
-        }
-        if result.isEmpty, let cached = CredentialStorage.cachedTimetable {
-            for offset in [0, 1] {
-                if let week = weekInterval(for: offset),
-                   cached.days.contains(where: { BakiDate.parse($0.date).map(week.contains) == true }) {
-                    return [offset: cached]
-                }
-            }
         }
         return result
     }
@@ -351,12 +530,8 @@ struct TimetableScreen: View {
 
     private static func weekRangeText(for offset: Int) -> String? {
         guard let start = weekInterval(for: offset)?.start,
-              let friday = calendar.date(byAdding: .day, value: 4, to: start) else { return nil }
+              let friday = BakiDate.mondayFirstCalendar.date(byAdding: .day, value: 4, to: start) else { return nil }
         return "\(shortDateFormatter.string(from: start)) – \(shortDateFormatter.string(from: friday))"
-    }
-
-    private func dayName(for day: Day) -> String {
-        BakiDate.weekdayName(dayOfWeek: day.dayOfWeek, date: BakiDate.parse(day.date))
     }
 }
 
@@ -400,35 +575,56 @@ struct TimetableSkeleton: View {
     }
 }
 
+private struct DayTimetableSkeleton: View {
+    var body: some View {
+        List {
+            Section {
+                ForEach(1...4, id: \.self) { index in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text("Matematika")
+                                    .bold()
+                                Text("504")
+                            }
+                        }
+                        Spacer()
+                        Text("\(index).")
+                            .bold()
+                            .font(.system(size: 24))
+                    }
+                    .listRowBackground(
+                        HStack(spacing: 4) {
+                            Capsule()
+                                .fill(Color.gray.opacity(0.4))
+                                .frame(width: 3)
+                                .padding(.vertical, 6)
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color.gray.opacity(0.14))
+                        }
+                    )
+                }
+            } header: {
+                VStack(spacing: 1) {
+                    Text("Dnes")
+                        .font(.headline)
+                    Text("Pondělí • 19. 10. • 6 hodin")
+                        .font(.caption2)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.bottom, 4)
+            }
+        }
+        .padding(.top, 55)
+        .skeletonPulse()
+    }
+}
+
 struct LessonDetailView: View {
-    let atom: Atom
-    let day: Day
-    let subject: Subject?
-    let teacher: Teacher?
-    let room: Room?
-    let hour: Hour?
-
-    private var cleanSubjectName: String {
-        let name = subject?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let abbrev = subject?.abbrev.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !name.isEmpty {
-            return name
-        } else if !abbrev.isEmpty {
-            return abbrev
-        }
-        return "Hodina"
-    }
-
-    private var subjectAbbrev: String? {
-        guard let abbrev = subject?.abbrev.trimmingCharacters(in: .whitespacesAndNewlines), !abbrev.isEmpty,
-              let name = subject?.name.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
-              name.lowercased() != abbrev.lowercased() else {
-            return nil
-        }
-        return abbrev
-    }
+    let lesson: Lesson
 
     private var dayLine: String {
+        let day = lesson.day
         let date = BakiDate.parse(day.date)
         let title = BakiDate.weekdayName(dayOfWeek: day.dayOfWeek, date: date)
         guard date != nil else { return title }
@@ -436,35 +632,19 @@ struct LessonDetailView: View {
     }
 
     var body: some View {
+        let atom = lesson.atom
+        let hour = lesson.hour
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(alignment: .center, spacing: 6) {
-                        Text(cleanSubjectName)
-                            .font(.headline)
-                            .bold()
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        if let abbrev = subjectAbbrev {
-                            Text(abbrev)
-                                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                .foregroundStyle(.orange)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(Color.orange.opacity(0.25))
-                                .clipShape(Capsule())
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(Color.orange.opacity(0.5), lineWidth: 0.5)
-                                )
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                SubjectTitleHeader(
+                    title: lesson.subject?.fullName.nonBlank ?? "Hodina",
+                    abbrev: lesson.subject?.distinctAbbrev,
+                    tint: .orange
+                )
 
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        if let room = room?.displayName {
+                        if let room = lesson.room?.displayName {
                             Text(room)
                                 .font(.caption2)
                                 .bold()
@@ -481,7 +661,7 @@ struct LessonDetailView: View {
 
                     Spacer(minLength: 4)
 
-                    if let hour = hour, !hour.caption.isEmpty {
+                    if !hour.caption.isEmpty {
                         Text("\(hour.caption).")
                             .font(.system(size: 34, weight: .bold))
                             .foregroundStyle(.orange)
@@ -505,11 +685,9 @@ struct LessonDetailView: View {
                                 .bold()
                                 .foregroundStyle(.orange)
 
-                            if !change.displayDescription.isEmpty {
-                                Text(change.displayDescription)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
+                            Text(change.displayDescription)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                         }
                     }
                     .padding(8)
@@ -528,17 +706,14 @@ struct LessonDetailView: View {
                         subtitle: dayLine
                     )
 
-                    if let hour = hour {
-                        let timeRange = (!hour.beginTime.isEmpty && !hour.endTime.isEmpty) ? "\(hour.beginTime) – \(hour.endTime)" : nil
-                        InfoRow(
-                            icon: "clock.fill",
-                            iconColor: .blue,
-                            title: "\(hour.caption). hodina",
-                            subtitle: timeRange
-                        )
-                    }
+                    InfoRow(
+                        icon: "clock.fill",
+                        iconColor: .blue,
+                        title: "\(hour.caption). hodina",
+                        subtitle: hour.timeRange
+                    )
 
-                    if let room = room?.displayName {
+                    if let room = lesson.room?.displayName {
                         InfoRow(
                             icon: "mappin.and.ellipse",
                             iconColor: .red,
@@ -547,7 +722,7 @@ struct LessonDetailView: View {
                         )
                     }
 
-                    if let teacher = teacher?.name {
+                    if let teacher = lesson.teacher?.displayName.nonBlank {
                         InfoRow(
                             icon: "person.fill",
                             iconColor: .green,
@@ -557,46 +732,12 @@ struct LessonDetailView: View {
                     }
                 }
 
-                if let theme = atom.theme?.trimmingCharacters(in: .whitespacesAndNewlines), !theme.isEmpty {
-                    Divider()
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "text.book.closed.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Text("Téma")
-                                .font(.caption2)
-                                .bold()
-                                .foregroundStyle(.secondary)
-                        }
-
-                        Text(theme)
-                            .font(.body)
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                if let theme = atom.theme?.nonBlank {
+                    DetailTextSection(icon: "text.book.closed.fill", title: "Téma", text: theme)
                 }
 
-                if let notice = atom.notice?.trimmingCharacters(in: .whitespacesAndNewlines), !notice.isEmpty {
-                    Divider()
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "info.circle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Text("Poznámka")
-                                .font(.caption2)
-                                .bold()
-                                .foregroundStyle(.secondary)
-                        }
-
-                        Text(notice)
-                            .font(.body)
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                if let notice = atom.notice?.nonBlank {
+                    DetailTextSection(icon: "info.circle.fill", title: "Poznámka", text: notice)
                 }
             }
             .padding(.horizontal, 4)

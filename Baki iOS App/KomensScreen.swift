@@ -1,111 +1,319 @@
 import SwiftUI
 import QuickLook
 
+enum KomensFolder: String, CaseIterable, Identifiable {
+    case received
+    case sent
+    case apology
+    case rating
+    case concepts
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .received: return "Přijaté"
+        case .sent: return "Odeslané"
+        case .apology: return "Omluvenky"
+        case .rating: return "Hodnocení"
+        case .concepts: return "Koncepty"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .received: return "tray.and.arrow.down"
+        case .sent: return "paperplane"
+        case .apology: return "doc.text"
+        case .rating: return "star"
+        case .concepts: return "doc.badge.ellipsis"
+        }
+    }
+
+    var emptyTitle: String {
+        switch self {
+        case .received: return "Žádné přijaté zprávy"
+        case .sent: return "Žádné odeslané zprávy"
+        case .apology: return "Žádné omluvenky"
+        case .rating: return "Žádná hodnocení"
+        case .concepts: return "Žádné koncepty"
+        }
+    }
+
+    var errorContext: BakiErrorPresentation.Context {
+        switch self {
+        case .received: return .komensInbox
+        case .sent: return .komensSent
+        case .apology: return .komensApology
+        case .rating: return .komensRating
+        case .concepts: return .komensConcepts
+        }
+    }
+
+    /// The message folder to fetch; nil for concepts, which aren't messages.
+    var messageType: BakiClient.MessageType? {
+        switch self {
+        case .received: return .received
+        case .sent: return .sent
+        case .apology: return .apology
+        case .rating: return .rating
+        case .concepts: return nil
+        }
+    }
+}
+
+/// What a message screen lists: a Komens folder or the Nástěnka.
+enum MessageSource: Hashable, Identifiable {
+    case komens(KomensFolder)
+    case noticeboard
+
+    var id: String {
+        switch self {
+        case .komens(let folder): return folder.rawValue
+        case .noticeboard: return "noticeboard"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .komens(.received): return "Komens"
+        case .komens(let folder): return folder.title
+        case .noticeboard: return "Nástěnka"
+        }
+    }
+
+    var emptyTitle: String {
+        switch self {
+        case .komens(let folder): return folder.emptyTitle
+        case .noticeboard: return "Na nástěnce nejsou žádné zprávy"
+        }
+    }
+
+    var emptyIcon: String {
+        switch self {
+        case .komens(let folder): return folder.systemImage
+        case .noticeboard: return "pin"
+        }
+    }
+
+    var errorContext: BakiErrorPresentation.Context {
+        switch self {
+        case .komens(let folder): return folder.errorContext
+        case .noticeboard: return .noticeboard
+        }
+    }
+
+    /// The message folder to fetch; nil for concepts.
+    var messageType: BakiClient.MessageType? {
+        switch self {
+        case .komens(let folder): return folder.messageType
+        case .noticeboard: return .noticeboard
+        }
+    }
+
+    /// Komens has folders and compose; the Nástěnka has neither.
+    var isKomens: Bool { self != .noticeboard }
+    var showsConcepts: Bool { self == .komens(.concepts) }
+    var isInbox: Bool { self == .komens(.received) }
+}
+
+/// The messages (or concepts) of a message screen, shared by the iOS and Mac screens. Switching the
+/// Komens folder shows that folder's cached copy until it loads.
+@Observable
+final class MessagesStore {
+    private(set) var source: MessageSource
+    private(set) var messages: [KomensMessage] = []
+    private(set) var concepts: [KomensConcept] = []
+    private(set) var isLoading = false
+    /// True once there is something to show: a cached copy, or a finished load (even a failed one).
+    private(set) var hasLoaded = false
+    /// Set when a load failed with nothing to show.
+    private(set) var loadError: BakiErrorPresentation?
+    /// Bumped after every successful load, so views can react to fresh data.
+    private(set) var version = 0
+
+    init(source: MessageSource) {
+        self.source = source
+        showCached()
+    }
+
+    /// The shown Komens folder. Setting it switches to that folder (Komens only).
+    var folder: KomensFolder {
+        get {
+            if case .komens(let folder) = source { return folder }
+            return .received
+        }
+        set {
+            guard source.isKomens, newValue != folder else { return }
+            source = .komens(newValue)
+            showCached()
+        }
+    }
+
+    /// Whether the shown list (messages or concepts) is empty.
+    var isEmpty: Bool {
+        source.showsConcepts ? concepts.isEmpty : messages.isEmpty
+    }
+
+    /// Messages matching the search text in sender, title or body.
+    func messages(matching query: String) -> [KomensMessage] {
+        guard let query = query.nonEmptyTrimmed else { return messages }
+        return messages.filter { message in
+            [message.senderName, message.title, message.plainText]
+                .contains { $0?.localizedStandardContains(query) == true }
+        }
+    }
+
+    /// Concepts matching the search text in title or body.
+    func concepts(matching query: String) -> [KomensConcept] {
+        guard let query = query.nonEmptyTrimmed else { return concepts }
+        return concepts.filter { concept in
+            [concept.title, concept.plainText]
+                .contains { $0?.localizedStandardContains(query) == true }
+        }
+    }
+
+    /// Whether the shown list has anything matching the search text.
+    func hasMatches(_ query: String) -> Bool {
+        source.showsConcepts ? !concepts(matching: query).isEmpty : !messages(matching: query).isEmpty
+    }
+
+    private func showCached() {
+        loadError = nil
+        if let type = source.messageType {
+            let cached = BakiClient.shared.cachedMessages(type: type)
+            messages = cached ?? []
+            hasLoaded = cached != nil
+        } else {
+            let cached = BakiClient.shared.cachedKomensConcepts()
+            concepts = cached ?? []
+            hasLoaded = cached != nil
+        }
+    }
+
+    func load() async {
+        let target = source
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            if let type = target.messageType {
+                let fetched = try await BakiClient.shared.fetchMessages(type: type)
+                guard !Task.isCancelled, target == source else { return }
+                messages = fetched
+            } else {
+                let fetched = try await BakiClient.shared.fetchKomensConcepts()
+                guard !Task.isCancelled, target == source else { return }
+                concepts = fetched
+            }
+            loadError = nil
+            hasLoaded = true
+            version += 1
+        } catch {
+            guard !error.isCancellation, !Task.isCancelled, target == source else { return }
+            if isEmpty { loadError = .from(error, context: target.errorContext) }
+            hasLoaded = true
+        }
+    }
+
+    /// Marks an inbox message as read right away, and back as unread if the server refuses.
+    /// Messages of other folders are left alone.
+    func markAsRead(_ message: KomensMessage) async {
+        guard source.isInbox,
+              message.read == false,
+              let index = messages.firstIndex(where: { $0.id == message.id }) else { return }
+        messages[index].read = true
+        do {
+            try await BakiClient.shared.markMessageAsRead(message)
+            NotificationCenter.default.post(name: .bakiKomensReadChanged, object: nil)
+        } catch {
+            if let index = messages.firstIndex(where: { $0.id == message.id }) {
+                messages[index].read = false
+            }
+        }
+    }
+}
+
+/// A concept (unsent draft) in a message list.
+struct KomensConceptRow: View {
+    let concept: KomensConcept
+
+    #if os(macOS)
+    private let metaFont = Font.caption
+    #else
+    private let metaFont = Font.footnote
+    #endif
+
+    var body: some View {
+        let text = concept.plainText
+        VStack(alignment: .leading, spacing: BakiRowStyle.lineSpacing) {
+            Text(concept.title?.nonEmptyTrimmed ?? "Koncept")
+                .font(.headline)
+                .lineLimit(1)
+            if !text.isEmpty {
+                Text(text)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            HStack(spacing: 8) {
+                if let date = concept.effectiveDateString {
+                    Text(BakiDate.formatDisplayDate(date))
+                }
+                if concept.recipientsCount > 0 {
+                    Text("\(concept.recipientsCount) příjemců")
+                }
+            }
+            .font(metaFont)
+            .foregroundStyle(.secondary)
+        }
+        .bakiListRow()
+    }
+}
+
 #if os(iOS)
-struct KomensScreen: View {
-    var body: some View {
-        MessagesScreen(type: .received)
-    }
-}
-
-struct NoticeboardScreen: View {
-    var body: some View {
-        MessagesScreen(type: .noticeboard)
-    }
-}
-
 struct MessagesScreen: View {
-    let type: BakiClient.MessageType
+    private var duoSplit = DuoSplitState()
 
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @Environment(\.allowsDuoSplit) private var allowsDuoSplit
-
-    @State private var messages: [KomensMessage]
-    @State private var isLoading: Bool = false
-    @State private var hasLoaded: Bool
-    @State private var loadFailed = false
-
-    init(type: BakiClient.MessageType) {
-        self.type = type
-        let cached = BakiClient.shared.cachedMessages(type: type)
-        _messages = State(initialValue: cached ?? [])
-        _hasLoaded = State(initialValue: cached != nil)
-    }
+    @State private var store: MessagesStore
     @State private var showingCompose = false
     @State private var searchText = ""
     @State private var isSearching = false
     @State private var searchBarVisible = false
     @FocusState private var isSearchFieldFocused: Bool
     @State private var selectedMessageID: String?
+    @State private var selectedConceptID: String?
 
-    private var usesDuoSplit: Bool {
-        allowsDuoSplit && DuoEnvironment.isSplitAvailable(
-            horizontalSizeClass: horizontalSizeClass,
-            verticalSizeClass: verticalSizeClass
-        )
+    init(source: MessageSource) {
+        _store = State(initialValue: MessagesStore(source: source))
     }
 
-    private var selectedMessage: KomensMessage? {
-        guard let selectedMessageID else { return nil }
-        return filteredMessages.first { $0.id == selectedMessageID }
-            ?? messages.first { $0.id == selectedMessageID }
-    }
+    private var source: MessageSource { store.source }
 
-    /// Messages matching the search text in sender, title or body.
-    private var filteredMessages: [KomensMessage] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return messages }
-        return messages.filter { message in
-            [message.sender?.name ?? message.relevantName, message.title, message.plainText]
-                .contains { $0?.localizedStandardContains(query) == true }
-        }
-    }
-
-    private var screenTitle: String {
-        switch type {
-        case .received:
-            return "Komens"
-        case .noticeboard:
-            return "Nástěnka"
-        }
+    private var showsComposeButton: Bool {
+        source.isKomens && !isSearching
     }
 
     var body: some View {
         Group {
-            if !hasLoaded && isLoading {
+            if !store.hasLoaded && store.isLoading {
                 MessagesSkeleton()
-            } else if messages.isEmpty && loadFailed {
-                ContentUnavailableView {
-                    Label("Zprávy se nepodařilo načíst", systemImage: "exclamationmark.triangle")
-                } actions: {
-                    Button("Zkusit znovu") { Task { await loadMessages() } }
-                }
-            } else if messages.isEmpty {
-                ContentUnavailableView("Žádné zprávy", systemImage: "tray")
+            } else if store.isEmpty, let loadError = store.loadError {
+                LoadErrorView(error: loadError) { await store.load() }
+            } else if store.isEmpty {
+                ContentUnavailableView(source.emptyTitle, systemImage: source.emptyIcon)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .duoFloatingOverlay(isVisible: type == .received && !isSearching) {
+                    .duoFloatingOverlay(isVisible: showsComposeButton) {
                         composeButton
                     }
             } else {
                 DuoAdaptiveSplit(primaryRatio: 0.42) {
                     messagesList
                         .overlay {
-                            if filteredMessages.isEmpty {
+                            if !store.hasMatches(searchText) {
                                 ContentUnavailableView.search(text: searchText)
                             }
                         }
-                        .duoFloatingOverlay(isVisible: type == .received && !isSearching) {
-                            composeButton
-                        }
-                } primary: {
-                    messagesList
-                        .overlay {
-                            if filteredMessages.isEmpty {
-                                ContentUnavailableView.search(text: searchText)
-                            }
-                        }
-                        .duoFloatingOverlay(isVisible: type == .received && !isSearching) {
+                        .duoFloatingOverlay(isVisible: showsComposeButton) {
                             composeButton
                         }
                 } secondary: {
@@ -113,9 +321,22 @@ struct MessagesScreen: View {
                 }
             }
         }
-        .navigationTitle(screenTitle)
+        .navigationTitle(source.title)
         .duoPrefersTabBarCompression()
         .toolbar {
+            if source.isKomens {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Picker("Složka", selection: $store.folder) {
+                            ForEach(KomensFolder.allCases) { item in
+                                Label(item.title, systemImage: item.systemImage).tag(item)
+                            }
+                        }
+                    } label: {
+                        Label(store.folder.title, systemImage: store.folder.systemImage)
+                    }
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     if searchBarVisible {
@@ -140,52 +361,79 @@ struct MessagesScreen: View {
         .sheet(isPresented: $showingCompose) {
             ComposeMessageView()
         }
-        .task {
-            await loadMessages()
+        .onChange(of: source) {
+            selectedMessageID = nil
+            selectedConceptID = nil
+        }
+        .task(id: source) {
+            await store.load()
         }
         .refreshable {
-            await loadMessages()
+            await store.load()
         }
     }
 
     private var messagesList: some View {
         GroupedList {
-            ForEach(filteredMessages) { message in
-                if usesDuoSplit {
-                    Button {
-                        selectedMessageID = message.id
+            if source.showsConcepts {
+                ForEach(store.concepts(matching: searchText)) { concept in
+                    SplitSelectableRow(
+                        isSplit: duoSplit.isActive,
+                        isSelected: selectedConceptID == concept.id,
+                        select: { selectedConceptID = concept.id }
+                    ) {
+                        ConceptDetailView(concept: concept)
                     } label: {
-                        messageRow(message)
-                            .contentShape(Rectangle())
+                        KomensConceptRow(concept: concept)
                     }
-                    .buttonStyle(.plain)
-                    .listRowBackground(selectedMessageID == message.id ? Color.accentColor.opacity(0.14) : nil)
-                } else {
-                    NavigationLink {
-                        MessageDetailView(message: message)
-                            .task { await markAsRead(message) }
+                }
+            } else {
+                ForEach(store.messages(matching: searchText)) { message in
+                    SplitSelectableRow(
+                        isSplit: duoSplit.isActive,
+                        isSelected: selectedMessageID == message.id,
+                        select: { selectedMessageID = message.id }
+                    ) {
+                        messageDetail(message)
+                            .task { await store.markAsRead(message) }
                     } label: {
                         messageRow(message)
                     }
                 }
             }
         }
+        .groupedList()
     }
 
     @ViewBuilder
     private var detailPane: some View {
-        if let message = selectedMessage {
-            MessageDetailView(message: message, isEmbeddedInSplit: true)
+        if source.showsConcepts {
+            if let concept = store.concepts.first(where: { $0.id == selectedConceptID }) {
+                ConceptDetailView(concept: concept, isEmbeddedInSplit: true)
+                    .id(concept.id)
+            } else {
+                ContentUnavailableView(
+                    "Vyberte koncept",
+                    systemImage: "doc.badge.ellipsis",
+                    description: Text("Klepnutím na koncept zobrazíte jeho obsah.")
+                )
+            }
+        } else if let message = store.messages.first(where: { $0.id == selectedMessageID }) {
+            messageDetail(message, isEmbeddedInSplit: true)
                 .id(message.id)
-                .task(id: message.id) {
-                    await markAsRead(message)
-                }
+                .task(id: message.id) { await store.markAsRead(message) }
         } else {
             ContentUnavailableView(
                 "Vyberte zprávu",
                 systemImage: "envelope",
                 description: Text("Klepnutím na zprávu zobrazíte její text a přílohy.")
             )
+        }
+    }
+
+    private func messageDetail(_ message: KomensMessage, isEmbeddedInSplit: Bool = false) -> some View {
+        MessageDetailView(message: message, isEmbeddedInSplit: isEmbeddedInSplit) {
+            Task { await store.load() }
         }
     }
 
@@ -229,6 +477,7 @@ struct MessagesScreen: View {
         .padding(.vertical, 8)
     }
 
+    /// Inserts the search bar (focused) and fades it in.
     private func openSearch() {
         searchBarVisible = false
         isSearching = true
@@ -238,6 +487,7 @@ struct MessagesScreen: View {
         }
     }
 
+    /// Fades the search bar out, then removes it once the fade is over, unless it was reopened.
     private func closeSearch() {
         isSearchFieldFocused = false
         searchText = ""
@@ -252,11 +502,10 @@ struct MessagesScreen: View {
         }
     }
 
-    @ViewBuilder
     private func messageRow(_ message: KomensMessage) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: BakiRowStyle.lineSpacing) {
             HStack {
-                if let sender = message.sender?.name ?? message.relevantName, !sender.isEmpty {
+                if let sender = message.senderName {
                     Text(sender)
                         .font(.headline)
                         .lineLimit(1)
@@ -275,51 +524,19 @@ struct MessagesScreen: View {
                 }
             }
 
-            if let title = message.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            if let title = message.title?.nonEmptyTrimmed {
                 Text(title)
                     .font(.subheadline)
                     .lineLimit(1)
             }
 
-            if let dateStr = message.effectiveDateString {
-                Text(BakiDate.formatDisplayDate(dateStr))
-                    .font(.caption2)
+            if let date = message.effectiveDateString {
+                Text(BakiDate.formatDisplayDate(date))
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
             }
         }
-    }
-
-    private func markAsRead(_ message: KomensMessage) async {
-        guard message.read == false, let index = messages.firstIndex(where: { $0.id == message.id }) else { return }
-        messages[index].read = true
-        do {
-            try await BakiClient.shared.markMessageAsRead(message)
-            NotificationCenter.default.post(name: .bakiKomensReadChanged, object: nil)
-        } catch {
-            if let index = messages.firstIndex(where: { $0.id == message.id }) {
-                messages[index].read = false
-            }
-        }
-    }
-
-    private func loadMessages() async {
-        isLoading = true
-        defer { isLoading = false }
-        do {
-            let fetched = try await BakiClient.shared.fetchMessages(type: type)
-            guard !Task.isCancelled else { return }
-            messages = fetched
-            loadFailed = false
-            hasLoaded = true
-        } catch is CancellationError {
-            return
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            return
-        } catch {
-            guard !Task.isCancelled else { return }
-            if messages.isEmpty { loadFailed = true }
-            hasLoaded = true
-        }
+        .bakiRow()
     }
 }
 
@@ -327,7 +544,7 @@ struct MessagesSkeleton: View {
     var body: some View {
         GroupedList {
             ForEach(0..<4, id: \.self) { _ in
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: BakiRowStyle.lineSpacing) {
                     HStack {
                         Text("Mgr. Jan Novák")
                             .font(.headline)
@@ -340,11 +557,13 @@ struct MessagesSkeleton: View {
                         .lineLimit(1)
 
                     Text("2026-10-07")
-                        .font(.caption2)
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+                .bakiRow()
             }
         }
+        .groupedList()
         .skeletonPulse()
     }
 }
@@ -353,25 +572,21 @@ struct MessagesSkeleton: View {
 struct MessageDetailView: View {
     let message: KomensMessage
     var isEmbeddedInSplit: Bool = false
+    var onConfirmed: (() -> Void)? = nil
     @State private var showingReply = false
+    @State private var isConfirming = false
+    @State private var isConfirmed = false
+    @State private var confirmError = false
 
     private var canReply: Bool {
         message.canAnswer == true && message.sender?.id.isEmpty == false
     }
 
-    private var title: String {
-        let title = message.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return title.isEmpty ? "Zpráva" : title
-    }
-
-    private var sender: String? {
-        let name = (message.sender?.name ?? message.relevantName)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return name?.isEmpty == false ? name : nil
-    }
+    private var title: String { message.title?.nonEmptyTrimmed ?? "Zpráva" }
+    private var sender: String? { message.senderName }
 
     var body: some View {
         let plainText = message.plainText
-        let markdownText = cleanHTML(message.text ?? "", preserveLinks: true)
 
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
@@ -396,26 +611,54 @@ struct MessageDetailView: View {
                 }
 
                 if message.awaitsConfirmation {
-                    Label("Vyžaduje potvrzení přečtení ve webových Bakalářích", systemImage: "exclamationmark.circle")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.orange)
+                    if isConfirmed {
+                        Label("Přečtení potvrzeno", systemImage: "checkmark.circle.fill")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.green.opacity(0.14), in: .rect(cornerRadius: 10, style: .continuous))
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 10) {
+                                Label("Vyžaduje potvrzení přečtení", systemImage: "exclamationmark.circle")
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(.orange)
+                                Spacer(minLength: 8)
+                                Button {
+                                    Task { await confirmRead() }
+                                } label: {
+                                    if isConfirming {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Text("Potvrdit")
+                                            .font(.footnote.weight(.semibold))
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
+                                .controlSize(.small)
+                                .disabled(isConfirming)
+                            }
+                            if confirmError {
+                                Text("Potvrzení se nepodařilo. Zkuste to prosím znovu.")
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            }
+                        }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.orange.opacity(0.14), in: .rect(cornerRadius: 10, style: .continuous))
+                    }
                 }
 
                 Divider()
 
                 if !plainText.isEmpty {
-                    Text((try? AttributedString(
-                        markdown: markdownText,
-                        options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-                    )) ?? AttributedString(plainText))
-                        .font(.body)
-                        .lineSpacing(4)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
+                    HTMLBodyText(html: message.text, plainText: plainText)
                 } else if message.attachments?.isEmpty ?? true {
                     ContentUnavailableView("Zpráva nemá žádný text", systemImage: "text.alignleft")
                 }
@@ -447,6 +690,87 @@ struct MessageDetailView: View {
         .sheet(isPresented: $showingReply) {
             ReplyView(message: message, recipientName: sender)
         }
+    }
+
+    private func confirmRead() async {
+        isConfirming = true
+        confirmError = false
+        defer { isConfirming = false }
+        do {
+            try await BakiClient.shared.confirmMessage(message)
+            isConfirmed = true
+            onConfirmed?()
+        } catch {
+            confirmError = true
+        }
+    }
+}
+
+struct ConceptDetailView: View {
+    let concept: KomensConcept
+    var isEmbeddedInSplit: Bool = false
+
+    private var title: String { concept.title?.nonEmptyTrimmed ?? "Koncept" }
+
+    var body: some View {
+        let plainText = concept.plainText
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(title)
+                    .font(.title2.bold())
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+
+                HStack(spacing: 12) {
+                    if let dateStr = concept.effectiveDateString {
+                        Label(BakiDate.formatDisplayDate(dateStr), systemImage: "calendar")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    if concept.recipientsCount > 0 {
+                        Label("\(concept.recipientsCount) příjemců", systemImage: "person.2")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    if concept.attachmentsCount > 0 {
+                        Label("\(concept.attachmentsCount) příloh", systemImage: "paperclip")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Divider()
+
+                if !plainText.isEmpty {
+                    HTMLBodyText(html: concept.text, plainText: plainText)
+                } else {
+                    ContentUnavailableView("Koncept nemá žádný text", systemImage: "text.alignleft")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 16)
+        }
+        .duoDetailNavigationTitle("", isEmbeddedInSplit: isEmbeddedInSplit)
+    }
+}
+
+/// The body of a message or concept: its HTML as text with working links, or the plain text when
+/// that can't be read as Markdown.
+private struct HTMLBodyText: View {
+    let html: String?
+    let plainText: String
+
+    var body: some View {
+        Text((try? AttributedString(
+            markdown: cleanHTML(html ?? "", preserveLinks: true),
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        )) ?? AttributedString(plainText))
+            .font(.body)
+            .lineSpacing(4)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
     }
 }
 
@@ -494,10 +818,7 @@ private struct AttachmentRow: View {
     let attachment: KomensAttachment
     let isDownloading: Bool
 
-    private var name: String {
-        let name = attachment.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return name.isEmpty ? "Příloha" : name
-    }
+    private var name: String { attachment.name?.nonEmptyTrimmed ?? "Příloha" }
 
     private var icon: String {
         let type = attachment.type?.lowercased() ?? ""
@@ -917,29 +1238,28 @@ struct ComposeMessageView: View {
 
     private func loadTypes() async {
         if types.isEmpty, let cached = BakiClient.shared.cachedMessageTypes() {
-            types = cached.messageTypes
-            if selectedTypeID == nil {
-                selectedTypeID = types.first?.id
-                selectedRecipientTypeID = types.first?.recipientsTypes.first?.id
-                applyDefaultRecipients()
-            }
+            show(cached.messageTypes)
         }
         isLoading = types.isEmpty
         loadFailed = false
         do {
-            let response = try await BakiClient.shared.fetchMessageTypes()
-            types = response.messageTypes
-            if selectedTypeID == nil {
-                selectedTypeID = types.first?.id
-                selectedRecipientTypeID = types.first?.recipientsTypes.first?.id
-                applyDefaultRecipients()
-            }
+            show(try await BakiClient.shared.fetchMessageTypes().messageTypes)
         } catch {
             if types.isEmpty {
                 loadFailed = true
             }
         }
         isLoading = false
+    }
+
+    /// Shows the available message types, preselecting the first one (and its first recipient type)
+    /// unless the user already picked one.
+    private func show(_ newTypes: [KomensMessageTypeOption]) {
+        types = newTypes
+        guard selectedTypeID == nil else { return }
+        selectedTypeID = types.first?.id
+        selectedRecipientTypeID = types.first?.recipientsTypes.first?.id
+        applyDefaultRecipients()
     }
 
     private func send() async {
@@ -996,8 +1316,7 @@ private struct RecipientPickerView: View {
     @State private var searchText = ""
 
     private var filtered: [KomensRecipient] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return recipientType.recipients }
+        guard let query = searchText.nonEmptyTrimmed else { return recipientType.recipients }
         return recipientType.recipients.filter { $0.title.localizedStandardContains(query) }
     }
 
@@ -1055,8 +1374,7 @@ struct ReplyView: View {
     @State private var sendFailed = false
 
     private var subject: String {
-        let original = message.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if original.isEmpty { return "Re: zpráva" }
+        guard let original = message.title?.nonEmptyTrimmed else { return "Re: zpráva" }
         return original.lowercased().hasPrefix("re:") ? original : "Re: \(original)"
     }
 

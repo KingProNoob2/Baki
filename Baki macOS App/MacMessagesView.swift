@@ -4,78 +4,65 @@ import SwiftUI
 /// Komens and Nástěnka: the message list in the list column, the selected message in the detail
 /// column, with search and compose in the window toolbar.
 struct MacMessagesView: View {
-    let type: BakiClient.MessageType
-
-    @Environment(MacDetailModel.self) private var detail
-    @State private var messages: [KomensMessage]
-    @State private var isLoading = false
-    @State private var loaded: Bool
-    @State private var loadFailed = false
+    @State private var store: MessagesStore
     @State private var reloadToken = 0
     @State private var showingCompose = false
     @State private var searchText = ""
-    @State private var selection: KomensMessage.ID?
+    @State private var selection: String?
 
-    init(type: BakiClient.MessageType) {
-        self.type = type
-        let cached = BakiClient.shared.cachedMessages(type: type)
-        _messages = State(initialValue: cached ?? [])
-        _loaded = State(initialValue: cached != nil)
+    init(source: MessageSource) {
+        _store = State(initialValue: MessagesStore(source: source))
     }
 
-    private var title: String {
-        switch type {
-        case .received: return "Komens"
-        case .noticeboard: return "Nástěnka"
-        }
-    }
+    private var source: MessageSource { store.source }
 
     private var subtitle: String? {
-        guard !messages.isEmpty else { return nil }
-        let unread = messages.filter(\.isUnread).count
-        if type == .received, unread > 0 { return "\(unread) nepřečtených" }
-        return "\(messages.count) zpráv"
-    }
-
-    /// Messages matching the search text in sender, title or body.
-    private var filtered: [KomensMessage] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return messages }
-        return messages.filter { message in
-            [message.sender?.name ?? message.relevantName, message.title, message.plainText]
-                .contains { $0?.localizedStandardContains(query) == true }
+        if source.showsConcepts {
+            return store.concepts.isEmpty ? nil : "\(store.concepts.count) konceptů"
         }
+        guard !store.messages.isEmpty else { return nil }
+        let unread = store.messages.filter(\.isUnread).count
+        if source.isInbox, unread > 0 { return "\(unread) nepřečtených" }
+        return "\(store.messages.count) zpráv"
     }
 
     var body: some View {
         Group {
-            if !loaded || (messages.isEmpty && isLoading) {
+            if !store.hasLoaded || (store.isEmpty && store.isLoading) {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if messages.isEmpty && loadFailed {
-                ContentUnavailableView {
-                    Label("Zprávy se nepodařilo načíst", systemImage: "exclamationmark.triangle")
-                } actions: {
-                    Button("Zkusit znovu") { reloadToken &+= 1 }
-                }
-            } else if messages.isEmpty {
-                ContentUnavailableView("Žádné zprávy", systemImage: "tray")
-            } else if filtered.isEmpty {
+            } else if store.isEmpty, let loadError = store.loadError {
+                LoadErrorView(error: loadError) { reloadToken &+= 1 }
+            } else if store.isEmpty {
+                ContentUnavailableView(source.emptyTitle, systemImage: source.emptyIcon)
+            } else if !store.hasMatches(searchText) {
                 ContentUnavailableView.search(text: searchText)
+            } else if source.showsConcepts {
+                List(store.concepts(matching: searchText), selection: $selection) { concept in
+                    KomensConceptRow(concept: concept)
+                        .tag(concept.id)
+                }
+                .macList()
             } else {
-                List(filtered, selection: $selection) { message in
+                List(store.messages(matching: searchText), selection: $selection) { message in
                     row(message)
                         .tag(message.id)
                 }
                 .macList()
             }
         }
-        .macScreen(title: title) {
-            MacScreenHeader(title: title, subtitle: subtitle)
-        }
+        .macScreen(title: source.title, subtitle: subtitle)
         .searchable(text: $searchText, prompt: "Hledat")
         .toolbar {
-            if type == .received {
+            if source.isKomens {
+                ToolbarItem {
+                    Picker("Složka", selection: $store.folder) {
+                        ForEach(KomensFolder.allCases) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button("Nová zpráva", systemImage: "square.and.pencil") {
                         showingCompose = true
@@ -87,23 +74,26 @@ struct MacMessagesView: View {
             ComposeMessageView()
                 .frame(minWidth: 500, minHeight: 520)
         }
+        .onChange(of: source) { selection = nil }
         .onChange(of: selection) {
-            guard let message = messages.first(where: { $0.id == selection }) else {
-                detail.reset()
-                return
+            if let message = store.messages.first(where: { $0.id == selection }) {
+                Task { await store.markAsRead(message) }
             }
-            detail.show(id: message.id, content: AnyView(MessageDetailView(message: message)))
-            if type == .received {
-                Task { await markAsRead(message) }
+        }
+        .macDetail(selection: $selection, reloadTrigger: store.version) { id in
+            if source.showsConcepts {
+                return store.concepts.first { $0.id == id }.map { AnyView(ConceptDetailView(concept: $0)) }
+            }
+            return store.messages.first { $0.id == id }.map { message in
+                AnyView(MessageDetailView(message: message) { reloadToken &+= 1 })
             }
         }
         .focusedSceneValue(\.refreshAction, RefreshAction { reloadToken &+= 1 })
-        .task(id: reloadToken) { await load() }
+        .task(id: "\(reloadToken)-\(source.id)") { await store.load() }
     }
 
     private func row(_ message: KomensMessage) -> some View {
-        let sender = message.sender?.name ?? message.relevantName
-        let title = message.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let sender = message.senderName
 
         return HStack(alignment: .top, spacing: 12) {
             SenderAvatar(name: sender)
@@ -128,7 +118,7 @@ struct MacMessagesView: View {
                             .accessibilityLabel("Obsahuje přílohu")
                     }
                 }
-                if !title.isEmpty {
+                if let title = message.title?.nonEmptyTrimmed {
                     Text(title)
                         .font(.subheadline)
                         .lineLimit(2)
@@ -141,48 +131,6 @@ struct MacMessagesView: View {
             }
         }
         .padding(.vertical, 6)
-    }
-
-    private func markAsRead(_ message: KomensMessage) async {
-        guard type == .received,
-              message.read == false,
-              let index = messages.firstIndex(where: { $0.id == message.id }) else { return }
-        messages[index].read = true
-        do {
-            try await BakiClient.shared.markMessageAsRead(message)
-            NotificationCenter.default.post(name: .bakiKomensReadChanged, object: nil)
-        } catch {
-            if let index = messages.firstIndex(where: { $0.id == message.id }) {
-                messages[index].read = false
-            }
-        }
-    }
-
-    private func load() async {
-        isLoading = true
-        defer { isLoading = false }
-        do {
-            let fetched = try await BakiClient.shared.fetchMessages(type: type)
-            guard !Task.isCancelled else { return }
-            messages = fetched
-            loadFailed = false
-            loaded = true
-            if let selection {
-                if let existing = messages.first(where: { $0.id == selection }) {
-                    detail.show(id: existing.id, content: AnyView(MessageDetailView(message: existing)))
-                } else {
-                    self.selection = nil
-                }
-            }
-        } catch is CancellationError {
-            return
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            return
-        } catch {
-            guard !Task.isCancelled else { return }
-            if messages.isEmpty { loadFailed = true }
-            loaded = true
-        }
     }
 }
 #endif

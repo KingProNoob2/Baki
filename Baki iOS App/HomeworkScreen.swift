@@ -1,18 +1,23 @@
 import SwiftUI
 
+/// The student's homework, shared by the iOS and Mac screens and their detail views: it starts from
+/// the cache, refreshes from the server and marks tasks done.
 @Observable
 final class HomeworkStore {
-    var homeworks: [Homework] = []
-    var isLoading = false
-    var hasLoaded = false
-    var loadFailed = false
+    private(set) var homeworks: [Homework] = []
+    private(set) var isLoading = false
+    private(set) var hasLoaded = false
+    private(set) var loadFailed = false
+    /// Bumped after every successful load.
+    private(set) var version = 0
+    /// Set when marking a task done or not done failed; the screen shows an alert.
     var toggleFailed = false
-    var togglingIDs: Set<String> = []
+    private(set) var togglingIDs: Set<String> = []
 
     init() {
         if let cached = BakiClient.shared.cachedHomeworks() {
-            self.homeworks = cached
-            self.hasLoaded = true
+            homeworks = cached
+            hasLoaded = true
         }
     }
 
@@ -41,22 +46,15 @@ final class HomeworkStore {
     func load() async {
         isLoading = true
         defer { isLoading = false }
-        let calendar = Calendar.current
-        let today = calendar.startOfDay(for: Date())
-        let from = calendar.date(byAdding: .day, value: -60, to: today) ?? today
-        let to = calendar.date(byAdding: .day, value: 60, to: today) ?? today
         do {
-            let fetched = try await BakiClient.shared.fetchHomeworks(from: from, to: to)
+            let fetched = try await BakiClient.shared.fetchHomeworks()
             guard !Task.isCancelled else { return }
             homeworks = fetched
             loadFailed = false
             hasLoaded = true
-        } catch is CancellationError {
-            return
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            return
+            version += 1
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !error.isCancellation, !Task.isCancelled else { return }
             if homeworks.isEmpty { loadFailed = true }
             hasLoaded = true
         }
@@ -85,187 +83,66 @@ final class HomeworkStore {
     }
 }
 
-#if os(iOS)
-struct HomeworkScreen: View {
-    private enum Mode: String, CaseIterable, Identifiable {
-        case current = "Aktuální"
-        case all = "Vše"
+/// View modes of the Úkoly screen. The raw values are persisted by `SavedMode`.
+enum HomeworkMode: String, CaseIterable, Identifiable {
+    case current = "Aktuální"
+    case all = "Vše"
 
-        var id: Self { self }
+    var id: Self { self }
 
-        var systemImage: String {
-            switch self {
-            case .current: return "checklist.unchecked"
-            case .all: return "checklist"
-            }
+    var systemImage: String {
+        switch self {
+        case .current: return "checklist.unchecked"
+        case .all: return "checklist"
         }
     }
+}
 
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @Environment(\.allowsDuoSplit) private var allowsDuoSplit
-
-    @State private var store = HomeworkStore()
-    @State private var mode: Mode = SavedMode.load("homework", default: .current)
-    @State private var selectedHomeworkID: String?
-
-    private var usesDuoSplit: Bool {
-        allowsDuoSplit && DuoEnvironment.isSplitAvailable(
-            horizontalSizeClass: horizontalSizeClass,
-            verticalSizeClass: verticalSizeClass
-        )
-    }
-
-    private var resolvedSelectedHomeworkID: String? {
-        if let selectedHomeworkID, store.homework(id: selectedHomeworkID) != nil {
-            return selectedHomeworkID
-        }
-        if mode == .current {
-            return store.pending.first?.id
-        }
-        return store.pending.first?.id ?? store.finished.first?.id
-    }
+/// The homework list's sections: overdue and upcoming tasks, plus finished ones in the Vše mode.
+struct HomeworkSections<Row: View>: View {
+    let store: HomeworkStore
+    let mode: HomeworkMode
+    @ViewBuilder let row: (Homework) -> Row
 
     var body: some View {
-        Group {
-            if !store.hasLoaded && store.homeworks.isEmpty {
-                ProgressView()
-            } else if store.homeworks.isEmpty && store.loadFailed {
-                ContentUnavailableView {
-                    Label("Úkoly se nepodařilo načíst", systemImage: "exclamationmark.triangle")
-                } actions: {
-                    Button("Zkusit znovu") { Task { await store.load() } }
-                }
-            } else if store.homeworks.isEmpty {
-                ContentUnavailableView("Žádné úkoly", systemImage: "checklist")
-            } else {
-                DuoAdaptiveSplit(primaryRatio: 0.45) {
-                    list
-                } primary: {
-                    list
-                } secondary: {
-                    detailPane
-                }
-            }
-        }
-        .navigationTitle("Úkoly")
-        .duoPrefersTabBarCompression()
-        .onChange(of: mode) { SavedMode.save("homework", mode) }
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Picker("Zobrazení", selection: $mode) {
-                        ForEach(Mode.allCases) { mode in
-                            Label(mode.rawValue, systemImage: mode.systemImage).tag(mode)
-                        }
-                    }
-                } label: {
-                    Label("Zobrazení", systemImage: mode.systemImage)
-                }
-            }
-        }
-        .alert("Úkol se nepodařilo změnit", isPresented: $store.toggleFailed) {
-            Button("OK", role: .cancel) {}
-        }
-        .task {
-            guard !store.hasLoaded else { return }
-            await store.load()
-        }
-        .refreshable {
-            await store.load()
-        }
-    }
-
-    private var list: some View {
-        GroupedList {
-            if mode == .current && store.pending.isEmpty {
-                ContentUnavailableView(
-                    "Vše hotovo",
-                    systemImage: "checkmark.circle",
-                    description: Text("Nemáte žádné úkoly k odevzdání.")
-                )
-                .listRowBackground(Color.clear)
-            }
-
-            if !store.overdue.isEmpty {
-                Section("Po termínu") {
-                    rows(store.overdue)
-                }
-            }
-
-            if !store.upcoming.isEmpty {
-                Section("K odevzdání") {
-                    rows(store.upcoming)
-                }
-            }
-
-            if mode == .all && !store.finished.isEmpty {
-                Section("Hotové") {
-                    rows(store.finished)
-                }
-            }
-        }
-        .groupedList()
-    }
-
-    @ViewBuilder
-    private var detailPane: some View {
-        if let id = resolvedSelectedHomeworkID {
-            HomeworkDetailView(store: store, homeworkID: id, isEmbeddedInSplit: true)
-        } else {
+        if mode == .current && store.pending.isEmpty {
             ContentUnavailableView(
-                "Vyberte úkol",
-                systemImage: "checklist",
-                description: Text("Klepnutím na úkol zobrazíte jeho zadání a podrobnosti.")
+                "Vše hotovo",
+                systemImage: "checkmark.circle",
+                description: Text("Nemáte žádné úkoly k odevzdání.")
             )
+            #if os(macOS)
+            .listRowSeparator(.hidden)
+            #else
+            .listRowBackground(Color.clear)
+            #endif
         }
-    }
 
-    private func rows(_ homeworks: [Homework]) -> some View {
-        ForEach(homeworks) { homework in
-            Group {
-                if usesDuoSplit {
-                    Button {
-                        selectedHomeworkID = homework.id
-                    } label: {
-                        HomeworkRow(homework: homework) {
-                            Task { await store.toggleDone(homework) }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .listRowBackground(resolvedSelectedHomeworkID == homework.id ? Color.accentColor.opacity(0.14) : nil)
-                } else {
-                    NavigationLink {
-                        HomeworkDetailView(store: store, homeworkID: homework.id)
-                    } label: {
-                        HomeworkRow(homework: homework) {
-                            Task { await store.toggleDone(homework) }
-                        }
-                    }
-                }
+        if !store.overdue.isEmpty {
+            Section("Po termínu") {
+                ForEach(store.overdue, content: row)
             }
-            .swipeActions(edge: .leading) {
-                if !homework.isClosed {
-                    Button {
-                        Task { await store.toggleDone(homework) }
-                    } label: {
-                        if homework.isDone {
-                            Label("Nehotovo", systemImage: "arrow.uturn.backward")
-                        } else {
-                            Label("Hotovo", systemImage: "checkmark")
-                        }
-                    }
-                    .tint(homework.isDone ? .gray : .green)
-                }
+        }
+
+        if !store.upcoming.isEmpty {
+            Section("K odevzdání") {
+                ForEach(store.upcoming, content: row)
+            }
+        }
+
+        if mode == .all && !store.finished.isEmpty {
+            Section("Hotové") {
+                ForEach(store.finished, content: row)
             }
         }
     }
 }
 
-private struct HomeworkRow: View {
+/// A task with its done checkbox, subject, text and due date.
+struct HomeworkRow: View {
     let homework: Homework
+    /// Disables the checkbox while the change is being saved.
+    var isToggling = false
     let toggle: () -> Void
 
     var body: some View {
@@ -277,10 +154,10 @@ private struct HomeworkRow: View {
                     .contentTransition(.symbolEffect(.replace))
             }
             .buttonStyle(.borderless)
-            .disabled(homework.isClosed)
+            .disabled(homework.isClosed || isToggling)
             .accessibilityLabel(homework.isDone ? "Označit jako nehotové" : "Označit jako hotové")
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: BakiRowStyle.lineSpacing) {
                 HStack(spacing: 6) {
                     Text(homework.subjectName)
                         .font(.headline)
@@ -304,8 +181,122 @@ private struct HomeworkRow: View {
                 DueLabel(homework: homework)
             }
         }
-        .padding(.vertical, 2)
+        .bakiListRow()
         .opacity(homework.isDone || homework.isClosed ? 0.6 : 1)
+    }
+}
+
+#if os(iOS)
+struct HomeworkScreen: View {
+    private var duoSplit = DuoSplitState()
+
+    @State private var store = HomeworkStore()
+    @State private var mode: HomeworkMode = SavedMode.load("homework", default: .current)
+    @State private var selectedHomeworkID: String?
+
+    /// The selected task while it exists, else the first one listed.
+    private var resolvedSelectedHomeworkID: String? {
+        if let selectedHomeworkID, store.homework(id: selectedHomeworkID) != nil {
+            return selectedHomeworkID
+        }
+        if mode == .current {
+            return store.pending.first?.id
+        }
+        return store.pending.first?.id ?? store.finished.first?.id
+    }
+
+    var body: some View {
+        Group {
+            if !store.hasLoaded && store.homeworks.isEmpty {
+                ProgressView()
+            } else if store.homeworks.isEmpty && store.loadFailed {
+                LoadFailedView(title: "Úkoly se nepodařilo načíst") { await store.load() }
+            } else if store.homeworks.isEmpty {
+                ContentUnavailableView("Žádné úkoly", systemImage: "checklist")
+            } else {
+                DuoAdaptiveSplit(primaryRatio: 0.45) {
+                    list
+                } secondary: {
+                    detailPane
+                }
+            }
+        }
+        .navigationTitle("Úkoly")
+        .duoPrefersTabBarCompression()
+        .onChange(of: mode) { SavedMode.save("homework", mode) }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Picker("Zobrazení", selection: $mode) {
+                        ForEach(HomeworkMode.allCases) { mode in
+                            Label(mode.rawValue, systemImage: mode.systemImage).tag(mode)
+                        }
+                    }
+                } label: {
+                    Label("Zobrazení", systemImage: mode.systemImage)
+                }
+            }
+        }
+        .alert("Úkol se nepodařilo změnit", isPresented: $store.toggleFailed) {
+            Button("OK", role: .cancel) {}
+        }
+        .task {
+            guard !store.hasLoaded else { return }
+            await store.load()
+        }
+        .refreshable {
+            await store.load()
+        }
+    }
+
+    private var list: some View {
+        GroupedList {
+            HomeworkSections(store: store, mode: mode) { homework in
+                row(homework)
+            }
+        }
+        .groupedList()
+    }
+
+    @ViewBuilder
+    private var detailPane: some View {
+        if let id = resolvedSelectedHomeworkID {
+            HomeworkDetailView(store: store, homeworkID: id, isEmbeddedInSplit: true)
+        } else {
+            ContentUnavailableView(
+                "Vyberte úkol",
+                systemImage: "checklist",
+                description: Text("Klepnutím na úkol zobrazíte jeho zadání a podrobnosti.")
+            )
+        }
+    }
+
+    private func row(_ homework: Homework) -> some View {
+        SplitSelectableRow(
+            isSplit: duoSplit.isActive,
+            isSelected: resolvedSelectedHomeworkID == homework.id,
+            select: { selectedHomeworkID = homework.id }
+        ) {
+            HomeworkDetailView(store: store, homeworkID: homework.id)
+        } label: {
+            HomeworkRow(homework: homework) {
+                Task { await store.toggleDone(homework) }
+            }
+        }
+        .swipeActions(edge: .leading) {
+            if !homework.isClosed {
+                Button {
+                    Task { await store.toggleDone(homework) }
+                } label: {
+                    if homework.isDone {
+                        Label("Nehotovo", systemImage: "arrow.uturn.backward")
+                    } else {
+                        Label("Hotovo", systemImage: "checkmark")
+                    }
+                }
+                .tint(homework.isDone ? .gray : .green)
+            }
+        }
     }
 }
 #endif
@@ -316,9 +307,15 @@ struct DueLabel: View {
     var body: some View {
         if let due = homework.dueDate {
             let info = Self.describe(due, isPending: !homework.isDone && !homework.isClosed)
-            Label(info.text, systemImage: "calendar")
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(info.color)
+            // Plain HStack: a Label inside a List row gets the wide list icon column and
+            // would also pull the row separator in to its text.
+            HStack(spacing: 4) {
+                Image(systemName: "calendar")
+                Text(info.text)
+            }
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(info.color)
+            .accessibilityElement(children: .combine)
         }
     }
 
@@ -342,7 +339,8 @@ struct DueLabel: View {
     }
 }
 
-#if os(iOS)
+/// A task's text, details, attachments and done button. It reads the task from the store, so it
+/// follows changes such as marking it done.
 struct HomeworkDetailView: View {
     let store: HomeworkStore
     let homeworkID: String
@@ -356,10 +354,27 @@ struct HomeworkDetailView: View {
         }
     }
 
+    @ViewBuilder
     private func content(_ homework: Homework) -> some View {
-        let text = homework.contentText
+        #if os(macOS)
+        MacDetailForm {
+            Section {
+                MacHero(title: homework.subjectName) {
+                    MacTile(tint: homework.isDone ? .green : .blue) {
+                        Image(systemName: homework.isDone ? "checkmark" : "checklist")
+                            .font(.system(size: 40, weight: .semibold))
+                    }
+                }
+                DueLabel(homework: homework)
+                    .frame(maxWidth: .infinity)
+                    .macPlainRow()
+            }
 
-        return GroupedList {
+            sections(homework)
+        }
+        .navigationTitle(homework.subjectName)
+        #else
+        GroupedList {
             if isEmbeddedInSplit {
                 Section {
                     Text(homework.subjectName)
@@ -371,94 +386,93 @@ struct HomeworkDetailView: View {
                 .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 0, trailing: 4))
             }
 
-            Section("Zadání") {
-                if text.isEmpty {
-                    Text("Bez textu")
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text(text.linkified())
-                        .textSelection(.enabled)
-                }
-            }
-
-            if let notice = homework.notice?.trimmingCharacters(in: .whitespacesAndNewlines), !notice.isEmpty {
-                Section("Poznámka") {
-                    Text(notice)
-                        .textSelection(.enabled)
-                }
-            }
-
-            Section("Podrobnosti") {
-                if let start = homework.dateStart {
-                    LabeledContent {
-                        Text(BakiDate.formatCzechDate(start))
-                    } label: {
-                        Label("Zadáno", systemImage: "calendar.badge.plus")
-                    }
-                }
-                if let end = homework.dateEnd {
-                    LabeledContent {
-                        Text(BakiDate.formatCzechDate(end))
-                    } label: {
-                        Label("Odevzdat do", systemImage: "calendar.badge.clock")
-                    }
-                }
-                if let teacher = homework.teacher?.name, !teacher.isEmpty {
-                    LabeledContent {
-                        Text(teacher)
-                    } label: {
-                        Label("Vyučující", systemImage: "person")
-                    }
-                }
-                if let hour = homework.hour, hour > 0 {
-                    LabeledContent {
-                        Text("\(hour).")
-                    } label: {
-                        Label("Hodina", systemImage: "clock")
-                    }
-                }
-                if let group = homework.group?.name, !group.isEmpty, group != homework.subjectName {
-                    LabeledContent {
-                        Text(group)
-                    } label: {
-                        Label("Skupina", systemImage: "person.3")
-                    }
-                }
-                if homework.electronic == true {
-                    Label("Odevzdává se elektronicky", systemImage: "icloud.and.arrow.up")
-                }
-            }
-
-            if let attachments = homework.attachments, !attachments.isEmpty {
-                Section {
-                    AttachmentsSection(attachments: attachments)
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                }
-            }
-
-            Section {
-                // The action sits directly on the page on macOS, not inside a glass card.
-                Group {
-                    if homework.isClosed {
-                        Label("Úkol byl uzavřen vyučujícím", systemImage: "lock")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Button {
-                            Task { await store.toggleDone(homework) }
-                        } label: {
-                            Label(
-                                homework.isDone ? "Označit jako nehotové" : "Označit jako hotové",
-                                systemImage: homework.isDone ? "arrow.uturn.backward.circle" : "checkmark.circle"
-                            )
-                        }
-                    }
-                }
-                .plainGroupedRow()
-            }
+            sections(homework)
         }
         .groupedList()
         .duoDetailNavigationTitle(homework.subjectName, isEmbeddedInSplit: isEmbeddedInSplit, inline: false)
+        #endif
+    }
+
+    @ViewBuilder
+    private func sections(_ homework: Homework) -> some View {
+        let text = homework.contentText
+
+        Section("Zadání") {
+            if text.isEmpty {
+                Text("Bez textu")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(text.linkified())
+                    .textSelection(.enabled)
+            }
+        }
+
+        if let notice = homework.notice?.nonEmptyTrimmed {
+            Section("Poznámka") {
+                Text(notice)
+                    .textSelection(.enabled)
+            }
+        }
+
+        Section("Podrobnosti") {
+            if let start = homework.dateStart {
+                detailRow("Zadáno", systemImage: "calendar.badge.plus", value: BakiDate.formatCzechDate(start))
+            }
+            if let end = homework.dateEnd {
+                detailRow("Odevzdat do", systemImage: "calendar.badge.clock", value: BakiDate.formatCzechDate(end))
+            }
+            if let teacher = homework.teacher?.name, !teacher.isEmpty {
+                detailRow("Vyučující", systemImage: "person", value: teacher)
+            }
+            if let hour = homework.hour, hour > 0 {
+                detailRow("Hodina", systemImage: "clock", value: "\(hour).")
+            }
+            if let group = homework.group?.name, !group.isEmpty, group != homework.subjectName {
+                detailRow("Skupina", systemImage: "person.3", value: group)
+            }
+            if homework.electronic == true {
+                Label("Odevzdává se elektronicky", systemImage: "icloud.and.arrow.up")
+            }
+        }
+
+        if let attachments = homework.attachments, !attachments.isEmpty {
+            Section {
+                AttachmentsSection(attachments: attachments)
+                    #if os(iOS)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    #endif
+            }
+        }
+
+        Section {
+            if homework.isClosed {
+                Label("Úkol byl uzavřen vyučujícím", systemImage: "lock")
+                    .foregroundStyle(.secondary)
+            } else {
+                Button {
+                    Task { await store.toggleDone(homework) }
+                } label: {
+                    Label(
+                        homework.isDone ? "Označit jako nehotové" : "Označit jako hotové",
+                        systemImage: homework.isDone ? "arrow.uturn.backward.circle" : "checkmark.circle"
+                    )
+                }
+                #if os(macOS)
+                .buttonStyle(.glass)
+                .controlSize(.large)
+                .frame(maxWidth: .infinity)
+                .macPlainRow()
+                #endif
+            }
+        }
+    }
+
+    private func detailRow(_ title: String, systemImage: String, value: String) -> some View {
+        LabeledContent {
+            Text(value)
+        } label: {
+            Label(title, systemImage: systemImage)
+        }
     }
 }
-#endif

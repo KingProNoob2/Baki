@@ -4,19 +4,11 @@ import SwiftUI
 /// Vysvědčení (Mac): list of school terms in the list column, certificate details and final marks
 /// in the detail column.
 struct MacCertificateView: View {
-    @Environment(MacDetailModel.self) private var detail
-    @State private var terms: [CertificateTerm]
-    @State private var isLoading = false
-    @State private var loaded: Bool
-    @State private var loadFailed = false
+    @State private var store: RemoteStore<[CertificateTerm]> = .certificate()
     @State private var reloadToken = 0
     @State private var selection: String?
 
-    init() {
-        let cached = BakiClient.shared.cachedFinalMarks()
-        _terms = State(initialValue: cached ?? [])
-        _loaded = State(initialValue: cached != nil)
-    }
+    private var terms: [CertificateTerm] { store.value }
 
     private var subtitle: String {
         terms.isEmpty ? "Žádné vysvědčení" : "\(terms.count) pololetí"
@@ -24,10 +16,10 @@ struct MacCertificateView: View {
 
     var body: some View {
         Group {
-            if !loaded || (terms.isEmpty && isLoading) {
+            if !store.hasLoaded || (terms.isEmpty && store.isLoading) {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if terms.isEmpty && loadFailed {
+            } else if terms.isEmpty && store.loadFailed {
                 ContentUnavailableView {
                     Label("Vysvědčení se nepodařilo načíst", systemImage: "exclamationmark.triangle")
                 } actions: {
@@ -47,44 +39,16 @@ struct MacCertificateView: View {
                 .macList()
             }
         }
-        .macScreen(title: "Vysvědčení") {
-            MacScreenHeader(title: "Vysvědčení", subtitle: terms.isEmpty ? nil : subtitle)
-        }
-        .onChange(of: selection) {
-            guard let selected = terms.first(where: { $0.id == selection }) else {
-                detail.reset()
-                return
-            }
-            detail.show(id: selected.id, content: AnyView(MacCertificateDetailView(term: selected)))
+        .macScreen(title: "Vysvědčení", subtitle: terms.isEmpty ? nil : subtitle)
+        .macDetail(
+            selection: $selection,
+            reloadTrigger: store.version,
+            selectAfterReload: terms.first?.id
+        ) { id in
+            terms.first { $0.id == id }.map { MacCertificateDetailView(term: $0) }
         }
         .focusedSceneValue(\.refreshAction, RefreshAction { reloadToken &+= 1 })
-        .task(id: reloadToken) { await load() }
-    }
-
-    private func load() async {
-        isLoading = true
-        defer { isLoading = false }
-
-        do {
-            let fetched = try await BakiClient.shared.fetchFinalMarks()
-            guard !Task.isCancelled else { return }
-            terms = CertificateTerm.sortedNewestFirst(fetched)
-            loadFailed = false
-            loaded = true
-            if let selection, let existing = terms.first(where: { $0.id == selection }) {
-                detail.show(id: existing.id, content: AnyView(MacCertificateDetailView(term: existing)))
-            } else {
-                selection = terms.first?.id
-            }
-        } catch is CancellationError {
-            return
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            return
-        } catch {
-            guard !Task.isCancelled else { return }
-            if terms.isEmpty { loadFailed = true }
-            loaded = true
-        }
+        .task(id: reloadToken) { await store.load() }
     }
 }
 
@@ -107,8 +71,7 @@ private struct CertificateTermRow: View {
 
             Spacer(minLength: 8)
 
-            if let avg = term.marksAverage {
-                let avgStr = avg.formatted(.number.precision(.fractionLength(2)))
+            if let avg = term.marksAverage, let avgStr = term.averageText {
                 Text("Ø \(avgStr)")
                     .font(.subheadline.weight(.semibold).monospacedDigit())
                     .foregroundStyle(MarkColor.forGrade(avg))
@@ -136,9 +99,6 @@ struct MacCertificateDetailView: View {
         term.marksAverage.map { MarkColor.forGrade($0) } ?? .secondary
     }
 
-    private var averageText: String {
-        term.marksAverage.map { $0.formatted(.number.precision(.fractionLength(2))) } ?? "–"
-    }
 
     var body: some View {
         MacDetailForm {
@@ -147,7 +107,7 @@ struct MacCertificateDetailView: View {
                     VStack(spacing: 2) {
                         Text("Ø")
                             .font(.caption.weight(.bold))
-                        Text(averageText)
+                        Text(term.averageText ?? "–")
                             .font(.system(size: 26, weight: .bold, design: .rounded).monospacedDigit())
                     }
                     .foregroundStyle(MarkColor.foreground(for: averageColor))
@@ -155,12 +115,11 @@ struct MacCertificateDetailView: View {
             }
 
             Section("Podrobnosti") {
-                if let achievement = term.achievementText?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !achievement.isEmpty {
+                if let achievement = term.achievement {
                     LabeledContent("Celkové hodnocení") {
-                        Text(achievement.capitalizedFirst)
+                        Text(achievement.text)
                             .font(.body.weight(.medium))
-                            .foregroundStyle(achievement.localizedCaseInsensitiveContains("vyznamen") ? Color.orange : Color.primary)
+                            .foregroundStyle(achievement.kind.color)
                     }
                 }
 

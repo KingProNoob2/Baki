@@ -65,8 +65,7 @@ struct SchoolPicker: View {
     @State private var failed = false
 
     private var filtered: [Municipality] {
-        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return municipalities }
+        guard let text = query.nonEmptyTrimmed else { return municipalities }
         return municipalities.filter { $0.name.localizedStandardContains(text) }
     }
 
@@ -176,8 +175,7 @@ private struct SchoolList: View {
     @State private var failed = false
 
     private var filtered: [School] {
-        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return schools }
+        guard let text = query.nonEmptyTrimmed else { return schools }
         return schools.filter { $0.name.localizedStandardContains(text) }
     }
 

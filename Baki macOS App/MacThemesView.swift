@@ -3,30 +3,12 @@ import SwiftUI
 
 /// Témata (Mac): list of subjects in the middle column, lesson themes in the detail column.
 struct MacThemesView: View {
-    @Environment(MacDetailModel.self) private var detail
-    @State private var subjects: [SubjectInfo]
-    @State private var isLoading = false
-    @State private var loaded: Bool
-    @State private var loadFailed = false
+    @State private var store: RemoteStore<[SubjectInfo]> = .subjects()
     @State private var reloadToken = 0
     @State private var selection: String?
     @State private var searchText = ""
 
-    init() {
-        let cached = BakiClient.shared.cachedSubjects()
-        _subjects = State(initialValue: cached ?? [])
-        _loaded = State(initialValue: cached != nil)
-    }
-
-    private var filteredSubjects: [SubjectInfo] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return subjects }
-        return subjects.filter {
-            $0.subjectName.localizedCaseInsensitiveContains(query)
-            || $0.subjectAbbrev.localizedCaseInsensitiveContains(query)
-            || ($0.teacherName?.localizedCaseInsensitiveContains(query) ?? false)
-        }
-    }
+    private var subjects: [SubjectInfo] { store.value }
 
     private var subtitle: String? {
         guard !subjects.isEmpty else { return nil }
@@ -34,11 +16,13 @@ struct MacThemesView: View {
     }
 
     var body: some View {
+        let filteredSubjects = ThemesFormat.filtered(subjects, query: searchText)
+
         Group {
-            if !loaded || (subjects.isEmpty && isLoading) {
+            if !store.hasLoaded || (subjects.isEmpty && store.isLoading) {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if subjects.isEmpty && loadFailed {
+            } else if subjects.isEmpty && store.loadFailed {
                 ContentUnavailableView {
                     Label("Předměty se nepodařilo načíst", systemImage: "exclamationmark.triangle")
                 } actions: {
@@ -60,19 +44,17 @@ struct MacThemesView: View {
                 .macList()
             }
         }
-        .macScreen(title: "Témata") {
-            MacScreenHeader(title: "Témata", subtitle: subtitle)
-        }
+        .macScreen(title: "Témata", subtitle: subtitle)
         .searchable(text: $searchText, prompt: "Hledat předmět")
-        .onChange(of: selection) {
-            guard let selected = subjects.first(where: { $0.id == selection }) else {
-                detail.reset()
-                return
-            }
-            detail.show(id: selected.id, content: AnyView(MacSubjectThemesDetailView(subject: selected)))
+        .macDetail(
+            selection: $selection,
+            reloadTrigger: store.version,
+            selectAfterReload: subjects.first?.id
+        ) { id in
+            subjects.first { $0.id == id }.map { MacSubjectThemesDetailView(subject: $0) }
         }
         .focusedSceneValue(\.refreshAction, RefreshAction { reloadToken &+= 1 })
-        .task(id: reloadToken) { await load() }
+        .task(id: reloadToken) { await store.load() }
     }
 
     private func subjectRow(_ subject: SubjectInfo) -> some View {
@@ -94,96 +76,36 @@ struct MacThemesView: View {
         }
         .padding(.vertical, 3)
     }
-
-    private func load() async {
-        isLoading = true
-        defer { isLoading = false }
-
-        do {
-            let fetched = try await BakiClient.shared.fetchSubjects()
-            guard !Task.isCancelled else { return }
-            subjects = fetched.sorted {
-                $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
-            }
-            loadFailed = false
-            loaded = true
-            if let selection, let existing = subjects.first(where: { $0.id == selection }) {
-                detail.show(id: existing.id, content: AnyView(MacSubjectThemesDetailView(subject: existing)))
-            } else {
-                selection = subjects.first?.id
-            }
-        } catch is CancellationError {
-            return
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            return
-        } catch {
-            guard !Task.isCancelled else { return }
-            if subjects.isEmpty { loadFailed = true }
-            loaded = true
-        }
-    }
 }
 
 /// Detail column showing lesson themes for a single subject.
 struct MacSubjectThemesDetailView: View {
     let subject: SubjectInfo
 
-    @State private var themes: [SubjectTheme]
-    @State private var resolvedSubject: Subject?
-    @State private var isLoading = false
-    @State private var loaded: Bool
-    @State private var loadFailed = false
-    @State private var reloadToken = 0
+    @State private var store: RemoteStore<SubjectThemesResponse?>
     @State private var sortOrder: ThemeSortOrder = SavedMode.load("themesSort", default: .newest)
 
     init(subject: SubjectInfo) {
         self.subject = subject
-        if let cached = BakiClient.shared.cachedSubjectThemes(subjectId: subject.subjectID) {
-            _themes = State(initialValue: cached.themes)
-            _resolvedSubject = State(initialValue: cached.subject)
-            _loaded = State(initialValue: true)
-        } else {
-            _themes = State(initialValue: [])
-            _resolvedSubject = State(initialValue: nil)
-            _loaded = State(initialValue: false)
-        }
+        _store = State(initialValue: .themes(of: subject))
     }
 
-    private struct IdentifiedTheme: Identifiable {
-        let id: String
-        let theme: SubjectTheme
-    }
-
-    private var title: String {
-        let name = resolvedSubject?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return name.isEmpty ? subject.displayName : name
-    }
-
-    private var displayedThemes: [IdentifiedTheme] {
-        let sorted = ThemesFormat.sortedThemes(themes, order: sortOrder)
-        var seenCounts: [String: Int] = [:]
-        return sorted.map { item in
-            let base = "\(item.date)|\(item.hourCaption)|\(item.lessonLabel)|\(item.theme)|\(item.note)"
-            let count = seenCounts[base, default: 0]
-            seenCounts[base] = count + 1
-            return IdentifiedTheme(id: "\(base)#\(count)", theme: item)
-        }
-    }
+    private var themes: [SubjectTheme] { store.value?.themes ?? [] }
 
     var body: some View {
         Group {
-            if !loaded || (themes.isEmpty && isLoading) {
+            if !store.hasLoaded || (themes.isEmpty && store.isLoading) {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if themes.isEmpty && loadFailed {
+            } else if themes.isEmpty && store.loadFailed {
                 ContentUnavailableView {
                     Label("Témata se nepodařilo načíst", systemImage: "exclamationmark.triangle")
                 } actions: {
-                    Button("Zkusit znovu") { reloadToken &+= 1 }
+                    Button("Zkusit znovu") { Task { await store.load() } }
                 }
             } else {
                 MacDetailForm {
-                    MacHero(title: title, subtitle: subject.teacherName) {
+                    MacHero(title: ThemesFormat.title(of: subject, in: store.value), subtitle: subject.teacherName) {
                         MacTile(tint: .blue) {
                             Text(subject.displayAbbrev)
                                 .font(.system(size: subject.displayAbbrev.count > 4 ? 14 : 18, weight: .bold, design: .rounded))
@@ -206,6 +128,7 @@ struct MacSubjectThemesDetailView: View {
                                 .foregroundStyle(.secondary)
                         }
                     } else {
+                        let displayedThemes = ThemesFormat.identified(ThemesFormat.sortedThemes(themes, order: sortOrder))
                         Section {
                             ForEach(displayedThemes) { entry in
                                 SubjectThemeRow(item: entry.theme)
@@ -229,29 +152,7 @@ struct MacSubjectThemesDetailView: View {
             }
         }
         .onChange(of: sortOrder) { SavedMode.save("themesSort", sortOrder) }
-        .task(id: "\(subject.subjectID)|\(reloadToken)") { await load() }
-    }
-
-    private func load() async {
-        isLoading = true
-        defer { isLoading = false }
-
-        do {
-            let response = try await BakiClient.shared.fetchSubjectThemes(subjectId: subject.subjectID)
-            guard !Task.isCancelled else { return }
-            resolvedSubject = response.subject
-            themes = response.themes
-            loadFailed = false
-            loaded = true
-        } catch is CancellationError {
-            return
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            return
-        } catch {
-            guard !Task.isCancelled else { return }
-            if themes.isEmpty { loadFailed = true }
-            loaded = true
-        }
+        .task(id: subject.subjectID) { await store.load() }
     }
 }
 #endif

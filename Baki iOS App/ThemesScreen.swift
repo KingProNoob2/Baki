@@ -41,7 +41,7 @@ struct SubjectThemeRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: BakiRowStyle.lineSpacing) {
                 if item.theme.isEmpty {
                     Text("Bez zadaného tématu")
                         .font(.body)
@@ -98,9 +98,15 @@ struct SubjectThemeRow: View {
                     .fixedSize()
             }
         }
-        .padding(.vertical, 2)
+        .bakiRow()
         .accessibilityElement(children: .combine)
     }
+}
+
+/// A theme with an ID that stays unique even when the school lists the same lesson twice.
+struct IdentifiedTheme: Identifiable {
+    let id: String
+    let theme: SubjectTheme
 }
 
 enum ThemesFormat {
@@ -120,6 +126,20 @@ enum ThemesFormat {
         }
     }
 
+    static func sortedByName(_ subjects: [SubjectInfo]) -> [SubjectInfo] {
+        subjects.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+    }
+
+    /// Subjects whose name, abbreviation or teacher contains `query`; all of them for a blank query.
+    static func filtered(_ subjects: [SubjectInfo], query: String) -> [SubjectInfo] {
+        guard let query = query.nonEmptyTrimmed else { return subjects }
+        return subjects.filter {
+            $0.subjectName.localizedCaseInsensitiveContains(query)
+            || $0.subjectAbbrev.localizedCaseInsensitiveContains(query)
+            || ($0.teacherName?.localizedCaseInsensitiveContains(query) ?? false)
+        }
+    }
+
     static func sortedThemes(_ themes: [SubjectTheme], order: ThemeSortOrder) -> [SubjectTheme] {
         let indexed = themes.enumerated().sorted { lhs, rhs in
             let d1 = lhs.element.parsedDate ?? .distantPast
@@ -136,65 +156,90 @@ enum ThemesFormat {
         }
         return indexed.map(\.element)
     }
+
+    /// The subject's full name from its themes response, falling back to the listed name.
+    static func title(of subject: SubjectInfo, in response: SubjectThemesResponse?) -> String {
+        response?.subject?.name.nonEmptyTrimmed ?? subject.displayName
+    }
+
+    /// Gives every theme a stable ID; identical entries get a running number.
+    static func identified(_ themes: [SubjectTheme]) -> [IdentifiedTheme] {
+        var seenCounts: [String: Int] = [:]
+        return themes.map { item in
+            let base = "\(item.date)|\(item.hourCaption)|\(item.lessonLabel)|\(item.theme)|\(item.note)"
+            let count = seenCounts[base, default: 0]
+            seenCounts[base] = count + 1
+            return IdentifiedTheme(id: "\(base)#\(count)", theme: item)
+        }
+    }
 }
+
+extension RemoteStore where Value == [SubjectInfo] {
+    /// All subjects, sorted by name.
+    static func subjects() -> RemoteStore<[SubjectInfo]> {
+        RemoteStore(
+            cached: BakiClient.shared.cachedSubjects(),
+            placeholder: [],
+            prepare: { ThemesFormat.sortedByName($0) }
+        ) {
+            try await BakiClient.shared.fetchSubjects()
+        }
+    }
+}
+
+extension RemoteStore where Value == SubjectThemesResponse? {
+    /// The lesson themes written for one subject.
+    static func themes(of subject: SubjectInfo) -> RemoteStore<SubjectThemesResponse?> {
+        RemoteStore(
+            cached: BakiClient.shared.cachedSubjectThemes(subjectId: subject.subjectID),
+            placeholder: nil,
+            prepare: { $0 }
+        ) {
+            try await BakiClient.shared.fetchSubjectThemes(subjectId: subject.subjectID)
+        }
+    }
+}
+
 
 #if os(iOS)
 struct ThemesScreen: View {
-    @State private var subjects: [SubjectInfo]
+    private var duoSplit = DuoSplitState()
+
+    @State private var store: RemoteStore<[SubjectInfo]> = .subjects()
     @State private var selectedSubjectID: SubjectInfo.ID?
-    @State private var isLoading = false
-    @State private var loaded: Bool
-    @State private var loadFailed = false
     @State private var searchText = ""
 
-    init() {
-        let cached = BakiClient.shared.cachedSubjects()
-        _subjects = State(initialValue: cached ?? [])
-        _loaded = State(initialValue: cached != nil)
-    }
-
     private var filteredSubjects: [SubjectInfo] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return subjects }
-        return subjects.filter {
-            $0.subjectName.localizedCaseInsensitiveContains(query)
-            || $0.subjectAbbrev.localizedCaseInsensitiveContains(query)
-            || ($0.teacherName?.localizedCaseInsensitiveContains(query) ?? false)
-        }
-    }
-
-    private var selectedSubject: SubjectInfo? {
-        if let selectedSubjectID {
-            return filteredSubjects.first { $0.id == selectedSubjectID } ?? filteredSubjects.first
-        }
-        return filteredSubjects.first
+        ThemesFormat.filtered(store.value, query: searchText)
     }
 
     var body: some View {
+        let subjects = filteredSubjects
+
         Group {
-            if !loaded && isLoading {
+            if !store.hasLoaded && store.isLoading {
                 ThemesListSkeleton()
-            } else if subjects.isEmpty && loadFailed {
+            } else if store.value.isEmpty && store.loadFailed {
                 ContentUnavailableView {
                     Label("Předměty se nepodařilo načíst", systemImage: "exclamationmark.triangle")
                 } actions: {
-                    Button("Zkusit znovu") { Task { await load() } }
+                    Button("Zkusit znovu") { Task { await store.load() } }
                 }
-            } else if subjects.isEmpty {
+            } else if store.value.isEmpty {
                 ContentUnavailableView(
                     "Žádné předměty",
                     systemImage: "book.pages",
                     description: Text("Škola zatím nezveřejnila žádné předměty.")
                 )
-            } else if filteredSubjects.isEmpty {
+            } else if subjects.isEmpty {
                 ContentUnavailableView.search(text: searchText)
             } else {
+                let selected = subjects.first { $0.id == selectedSubjectID } ?? subjects.first
+
                 DuoAdaptiveSplit(primaryRatio: 0.40) {
-                    compactSubjectsList
-                } primary: {
-                    splitSubjectsList
+                    subjectsList(subjects, selected: selected)
                 } secondary: {
-                    if let selected = selectedSubject {
+                    if let selected {
                         SubjectThemesDetailScreen(subject: selected, isEmbeddedInSplit: true)
                             .id(selected.subjectID)
                     } else {
@@ -210,47 +255,26 @@ struct ThemesScreen: View {
         .toolbar {
             DefaultToolbarItem(kind: .search, placement: .topBarTrailing)
         }
-        .task {
-            await load()
-        }
-        .refreshable { await load() }
+        .task { await store.load() }
+        .refreshable { await store.load() }
     }
 
-    private var compactSubjectsList: some View {
+    private func subjectsList(_ subjects: [SubjectInfo], selected: SubjectInfo?) -> some View {
         GroupedList {
             Section {
-                ForEach(filteredSubjects) { subject in
-                    NavigationLink {
+                ForEach(subjects) { subject in
+                    SplitSelectableRow(
+                        isSplit: duoSplit.isActive,
+                        isSelected: selected?.id == subject.id,
+                        select: { selectedSubjectID = subject.id }
+                    ) {
                         SubjectThemesDetailScreen(subject: subject)
                     } label: {
                         subjectRow(subject)
                     }
                 }
             } header: {
-                Text("Předměty (\(filteredSubjects.count))")
-            }
-        }
-        .groupedList()
-    }
-
-    private var splitSubjectsList: some View {
-        GroupedList {
-            Section {
-                ForEach(filteredSubjects) { subject in
-                    let isSelected = selectedSubject?.id == subject.id
-                    Button {
-                        selectedSubjectID = subject.id
-                    } label: {
-                        subjectRow(subject)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .listRowBackground(
-                        isSelected ? Color.accentColor.opacity(0.14) : nil
-                    )
-                }
-            } header: {
-                Text("Předměty (\(filteredSubjects.count))")
+                Text("Předměty (\(subjects.count))")
             }
         }
         .groupedList()
@@ -260,9 +284,9 @@ struct ThemesScreen: View {
         HStack(spacing: 12) {
             SubjectAbbrevBadge(text: subject.displayAbbrev)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: BakiRowStyle.lineSpacing) {
                 Text(subject.displayName)
-                    .font(.body.weight(.medium))
+                    .font(.headline)
                     .lineLimit(2)
 
                 if let teacher = subject.teacherName {
@@ -275,30 +299,7 @@ struct ThemesScreen: View {
 
             Spacer(minLength: 8)
         }
-        .padding(.vertical, 2)
-    }
-
-    private func load() async {
-        isLoading = true
-        defer { isLoading = false }
-
-        do {
-            let fetched = try await BakiClient.shared.fetchSubjects()
-            guard !Task.isCancelled else { return }
-            subjects = fetched.sorted {
-                $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
-            }
-            loadFailed = false
-            loaded = true
-        } catch is CancellationError {
-            return
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            return
-        } catch {
-            guard !Task.isCancelled else { return }
-            if subjects.isEmpty { loadFailed = true }
-            loaded = true
-        }
+        .bakiRow()
     }
 }
 
@@ -306,69 +307,40 @@ struct SubjectThemesDetailScreen: View {
     let subject: SubjectInfo
     var isEmbeddedInSplit: Bool = false
 
-    @State private var themes: [SubjectTheme]
-    @State private var resolvedSubject: Subject?
-    @State private var isLoading = false
-    @State private var loaded: Bool
-    @State private var loadFailed = false
+    @State private var store: RemoteStore<SubjectThemesResponse?>
     @State private var searchText = ""
     @State private var sortOrder: ThemeSortOrder = SavedMode.load("themesSort", default: .newest)
 
     init(subject: SubjectInfo, isEmbeddedInSplit: Bool = false) {
         self.subject = subject
         self.isEmbeddedInSplit = isEmbeddedInSplit
-        if let cached = BakiClient.shared.cachedSubjectThemes(subjectId: subject.subjectID) {
-            _themes = State(initialValue: cached.themes)
-            _resolvedSubject = State(initialValue: cached.subject)
-            _loaded = State(initialValue: true)
-        } else {
-            _themes = State(initialValue: [])
-            _resolvedSubject = State(initialValue: nil)
-            _loaded = State(initialValue: false)
-        }
+        _store = State(initialValue: .themes(of: subject))
     }
 
-    private var title: String {
-        let name = resolvedSubject?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return name.isEmpty ? subject.displayName : name
-    }
-
-    private struct IdentifiedTheme: Identifiable {
-        let id: String
-        let theme: SubjectTheme
-    }
+    private var themes: [SubjectTheme] { store.value?.themes ?? [] }
+    private var title: String { ThemesFormat.title(of: subject, in: store.value) }
 
     private var displayedThemes: [IdentifiedTheme] {
         let sorted = ThemesFormat.sortedThemes(themes, order: sortOrder)
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filtered: [SubjectTheme]
-        if query.isEmpty {
-            filtered = sorted
-        } else {
-            filtered = sorted.filter {
-                $0.theme.localizedCaseInsensitiveContains(query)
-                || $0.note.localizedCaseInsensitiveContains(query)
-                || $0.lessonLabel.localizedCaseInsensitiveContains(query)
-            }
-        }
-        var seenCounts: [String: Int] = [:]
-        return filtered.map { item in
-            let base = "\(item.date)|\(item.hourCaption)|\(item.lessonLabel)|\(item.theme)|\(item.note)"
-            let count = seenCounts[base, default: 0]
-            seenCounts[base] = count + 1
-            return IdentifiedTheme(id: "\(base)#\(count)", theme: item)
-        }
+        guard let query = searchText.nonEmptyTrimmed else { return ThemesFormat.identified(sorted) }
+        return ThemesFormat.identified(sorted.filter {
+            $0.theme.localizedCaseInsensitiveContains(query)
+            || $0.note.localizedCaseInsensitiveContains(query)
+            || $0.lessonLabel.localizedCaseInsensitiveContains(query)
+        })
     }
 
     var body: some View {
+        let displayedThemes = displayedThemes
+
         let content = Group {
-            if !loaded && isLoading {
+            if !store.hasLoaded && store.isLoading {
                 ThemesDetailSkeleton()
-            } else if themes.isEmpty && loadFailed {
+            } else if themes.isEmpty && store.loadFailed {
                 ContentUnavailableView {
                     Label("Témata se nepodařilo načíst", systemImage: "exclamationmark.triangle")
                 } actions: {
-                    Button("Zkusit znovu") { Task { await load() } }
+                    Button("Zkusit znovu") { Task { await store.load() } }
                 }
             } else if themes.isEmpty {
                 ContentUnavailableView(
@@ -391,18 +363,18 @@ struct SubjectThemesDetailScreen: View {
                         }
                     }
 
-                    if let teacher = subject.teacherName {
-                        Section {
+                    Section {
+                        if let teacher = subject.teacherName {
                             LabeledContent {
                                 Text(teacher)
                             } label: {
                                 Label("Vyučující", systemImage: "person")
                             }
-                            LabeledContent {
-                                Text(ThemesFormat.lessonCountText(themes.count))
-                            } label: {
-                                Label("Zapsaných hodin", systemImage: "book.pages")
-                            }
+                        }
+                        LabeledContent {
+                            Text(ThemesFormat.lessonCountText(themes.count))
+                        } label: {
+                            Label("Zapsaných hodin", systemImage: "book.pages")
                         }
                     }
 
@@ -418,8 +390,8 @@ struct SubjectThemesDetailScreen: View {
             }
         }
         .onChange(of: sortOrder) { SavedMode.save("themesSort", sortOrder) }
-        .task(id: subject.subjectID) { await load() }
-        .refreshable { await load() }
+        .task(id: subject.subjectID) { await store.load() }
+        .refreshable { await store.load() }
 
         if isEmbeddedInSplit {
             content
@@ -448,28 +420,6 @@ struct SubjectThemesDetailScreen: View {
             }
         } label: {
             Label("Řazení", systemImage: sortOrder.systemImage)
-        }
-    }
-
-    private func load() async {
-        isLoading = true
-        defer { isLoading = false }
-
-        do {
-            let response = try await BakiClient.shared.fetchSubjectThemes(subjectId: subject.subjectID)
-            guard !Task.isCancelled else { return }
-            resolvedSubject = response.subject
-            themes = response.themes
-            loadFailed = false
-            loaded = true
-        } catch is CancellationError {
-            return
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            return
-        } catch {
-            guard !Task.isCancelled else { return }
-            if themes.isEmpty { loadFailed = true }
-            loaded = true
         }
     }
 }

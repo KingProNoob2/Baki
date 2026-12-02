@@ -1,19 +1,9 @@
 import SwiftUI
 
-struct SubjectMark: Identifiable {
-    var id: String { mark.id }
-    let mark: Mark
-    let subject: Subject
-    let averageText: String?
-    let subjectNote: String?
-}
-
 struct MarksScreen: View {
-    private enum Mode: String, CaseIterable, Identifiable {
+    private enum Mode: String {
         case subjects = "Předměty"
         case recent = "Nejnovější"
-
-        var id: Self { self }
 
         var systemImage: String {
             switch self {
@@ -32,57 +22,10 @@ struct MarksScreen: View {
     @AppStorage("savedMode_marks") private var storedMode: String = Mode.subjects.rawValue
 
     init() {
-        if let cached = BakiClient.shared.cachedMarks() {
-            let sorted = cached.subjects.map { item -> SubjectMarks in
-                let marks = item.marks
-                    .map { (mark: $0, date: $0.parsedDate ?? .distantPast) }
-                    .sorted {
-                        if $0.date != $1.date { return $0.date > $1.date }
-                        let new1 = $0.mark.isNew == true
-                        let new2 = $1.mark.isNew == true
-                        if new1 != new2 { return new1 }
-                        return $0.mark.id > $1.mark.id
-                    }
-                    .map(\.mark)
-                return SubjectMarks(
-                    marks: marks,
-                    subject: item.subject,
-                    averageText: item.averageText,
-                    subjectNote: item.subjectNote,
-                    pointsOnly: item.pointsOnly,
-                    markPredictionEnabled: item.markPredictionEnabled
-                )
-            }
-            let recent = sorted
-                .flatMap { subject in
-                    subject.marks.map { mark in
-                        (
-                            item: SubjectMark(
-                                mark: mark,
-                                subject: subject.subject,
-                                averageText: subject.averageText,
-                                subjectNote: subject.subjectNote
-                            ),
-                            date: mark.parsedDate ?? .distantPast
-                        )
-                    }
-                }
-                .sorted {
-                    if $0.date != $1.date { return $0.date > $1.date }
-                    let new1 = $0.item.mark.isNew == true
-                    let new2 = $1.item.mark.isNew == true
-                    if new1 != new2 { return new1 }
-                    return $0.item.mark.id > $1.item.mark.id
-                }
-                .map(\.item)
-            _subjects = State(initialValue: sorted)
-            _recentMarks = State(initialValue: recent)
-            _loaded = State(initialValue: true)
-        } else {
-            _subjects = State(initialValue: [])
-            _recentMarks = State(initialValue: [])
-            _loaded = State(initialValue: false)
-        }
+        let cached = BakiClient.shared.cachedMarks()?.subjects.map(\.sortedNewestFirst)
+        _subjects = State(initialValue: cached ?? [])
+        _recentMarks = State(initialValue: SubjectMark.recent(from: cached ?? []))
+        _loaded = State(initialValue: cached != nil)
     }
 
     private var mode: Mode {
@@ -121,12 +64,7 @@ struct MarksScreen: View {
                             Section("Nejnovější") {
                                 ForEach(recentMarks) { item in
                                     NavigationLink {
-                                        MarkDetailView(
-                                            mark: item.mark,
-                                            subject: item.subject,
-                                            averageText: item.averageText,
-                                            subjectNote: item.subjectNote
-                                        )
+                                        MarkDetailView(item: item)
                                     } label: {
                                         recentRow(item)
                                     }
@@ -162,11 +100,10 @@ struct MarksScreen: View {
     private func subjectRow(_ item: SubjectMarks) -> some View {
         let isExpanded = expandedSubjects.contains(item.id)
         let hasNewMarks = item.marks.contains { $0.isNew == true }
-        let average = item.averageText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let name = item.subject.name.isEmpty ? item.subject.abbrev : item.subject.name
+        let average = item.averageText?.nonBlank
 
         return Button {
-            withAnimation {
+            withAnimation(.easeInOut(duration: 0.25)) {
                 if isExpanded {
                     expandedSubjects.remove(item.id)
                 } else {
@@ -177,7 +114,7 @@ struct MarksScreen: View {
             HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 4) {
-                        Text(name)
+                        Text(item.subject.fullName)
                             .font(.headline)
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
@@ -192,7 +129,7 @@ struct MarksScreen: View {
                     HStack {
                         Text(item.marks.isEmpty ? "Bez známek" : Self.markCountText(item.marks.count))
                         Spacer(minLength: 0)
-                        if !average.isEmpty {
+                        if let average {
                             Text("Ø \(average)")
                                 .accessibilityLabel("Průměr \(average)")
                         }
@@ -209,25 +146,29 @@ struct MarksScreen: View {
                         .rotationEffect(.degrees(isExpanded ? 180 : 0))
                 }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.gray)
+                    .opacity(isExpanded ? 0.4 : 0.22)
+                    .animation(.easeInOut(duration: 0.25), value: isExpanded)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .disabled(item.marks.isEmpty)
-        .listRowBackground(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.gray.opacity(isExpanded ? 0.4 : 0.22))
-        )
+        .listRowInsets(EdgeInsets())
+        .listRowBackground(Color.clear)
         .accessibilityHint(isExpanded ? "Skryje známky" : "Zobrazí známky")
     }
 
     @ViewBuilder
     private func markRows(for item: SubjectMarks) -> some View {
-        ForEach(item.marks) { mark in
+        ForEach(item.markItems) { markItem in
+            let mark = markItem.mark
             NavigationLink {
-                MarkDetailView(
-                    mark: mark,
-                    subject: item.subject,
-                    averageText: item.averageText,
-                    subjectNote: item.subjectNote
-                )
+                MarkDetailView(item: markItem)
             } label: {
                 markRow(mark)
             }
@@ -246,49 +187,6 @@ struct MarksScreen: View {
         }
     }
 
-    private static func isNewer(_ a: (mark: Mark, date: Date), _ b: (mark: Mark, date: Date)) -> Bool {
-        if a.date != b.date { return a.date > b.date }
-        let new1 = a.mark.isNew == true
-        let new2 = b.mark.isNew == true
-        if new1 != new2 { return new1 }
-        return a.mark.id > b.mark.id
-    }
-
-    private static func sortedNewestFirst(_ item: SubjectMarks) -> SubjectMarks {
-        let sorted = item.marks
-            .map { (mark: $0, date: $0.parsedDate ?? .distantPast) }
-            .sorted { Self.isNewer($0, $1) }
-            .map(\.mark)
-
-        return SubjectMarks(
-            marks: sorted,
-            subject: item.subject,
-            averageText: item.averageText,
-            subjectNote: item.subjectNote,
-            pointsOnly: item.pointsOnly,
-            markPredictionEnabled: item.markPredictionEnabled
-        )
-    }
-
-    private static func makeRecentMarks(from subjects: [SubjectMarks]) -> [SubjectMark] {
-        subjects
-            .flatMap { subject in
-                subject.marks.map { mark in
-                    (
-                        item: SubjectMark(
-                            mark: mark,
-                            subject: subject.subject,
-                            averageText: subject.averageText,
-                            subjectNote: subject.subjectNote
-                        ),
-                        date: mark.parsedDate ?? .distantPast
-                    )
-                }
-            }
-            .sorted { Self.isNewer(($0.item.mark, $0.date), ($1.item.mark, $1.date)) }
-            .map(\.item)
-    }
-
     private static func markCountText(_ count: Int) -> String {
         switch count {
         case 1: return "1 známka"
@@ -299,13 +197,10 @@ struct MarksScreen: View {
 
     @ViewBuilder
     private func recentRow(_ item: SubjectMark) -> some View {
-        let subjectName = item.subject.name.isEmpty ? item.subject.abbrev : item.subject.name
-        let caption = item.mark.caption?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
-                    Text(subjectName)
+                    Text(item.subject.fullName)
                         .font(.headline)
                         .lineLimit(1)
                     if item.mark.isNew == true {
@@ -316,7 +211,7 @@ struct MarksScreen: View {
                     }
                 }
 
-                Text(caption.isEmpty ? "Známka" : caption)
+                Text(item.mark.caption?.nonBlank ?? "Známka")
                     .font(.caption)
                     .lineLimit(1)
 
@@ -341,12 +236,12 @@ struct MarksScreen: View {
     private func markRow(_ mark: Mark) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                if let caption = mark.caption?.trimmingCharacters(in: .whitespacesAndNewlines), !caption.isEmpty {
+                if let caption = mark.caption?.nonBlank {
                     Text(caption)
                         .bold()
                         .lineLimit(1)
                 }
-                if let theme = mark.theme?.trimmingCharacters(in: .whitespacesAndNewlines), !theme.isEmpty {
+                if let theme = mark.theme?.nonBlank {
                     Text(theme)
                         .font(.caption2)
                         .lineLimit(1)
@@ -369,8 +264,8 @@ struct MarksScreen: View {
         }
         do {
             let response = try await BakiClient.shared.fetchMarks()
-            subjects = response.subjects.map(Self.sortedNewestFirst)
-            recentMarks = Self.makeRecentMarks(from: subjects)
+            subjects = response.subjects.map(\.sortedNewestFirst)
+            recentMarks = SubjectMark.recent(from: subjects)
             loadFailed = false
         } catch {
             if subjects.isEmpty { loadFailed = true }
@@ -413,7 +308,7 @@ struct MarkCardView: View {
     var body: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                if let caption = mark.caption?.trimmingCharacters(in: .whitespacesAndNewlines), !caption.isEmpty {
+                if let caption = mark.caption?.nonBlank {
                     Text(caption)
                         .font(.subheadline)
                         .bold()
@@ -439,9 +334,7 @@ struct MarkCardView: View {
                     }
                 }
 
-                if let calc = mark.calculatedMarkText?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !calc.isEmpty,
-                   calc != mark.displayText {
+                if let calc = mark.distinctCalculatedText {
                     Text("Vypočteno: \(calc)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -463,40 +356,13 @@ struct MarkCardView: View {
 }
 
 struct MarkDetailView: View {
-    let mark: Mark
-    let subject: Subject
-    let averageText: String?
-    let subjectNote: String?
+    let item: SubjectMark
 
     var body: some View {
+        let mark = item.mark
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(alignment: .center, spacing: 6) {
-                        let cleanName = subject.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let cleanAbbrev = subject.abbrev.trimmingCharacters(in: .whitespacesAndNewlines)
-
-                        Text(cleanName.isEmpty ? cleanAbbrev : cleanName)
-                            .font(.headline)
-                            .bold()
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        if !cleanAbbrev.isEmpty && cleanAbbrev.lowercased() != cleanName.lowercased() {
-                            Text(cleanAbbrev)
-                                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                .foregroundStyle(.blue)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(Color.blue.opacity(0.25))
-                                .clipShape(Capsule())
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(Color.blue.opacity(0.5), lineWidth: 0.5)
-                                )
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                SubjectTitleHeader(title: item.subject.fullName, abbrev: item.subject.distinctAbbrev, tint: .blue)
 
                 MarkCardView(mark: mark)
 
@@ -521,16 +387,16 @@ struct MarkDetailView: View {
                         )
                     }
 
-                    if let avg = averageText?.trimmingCharacters(in: .whitespacesAndNewlines), !avg.isEmpty {
+                    if let average = item.averageText?.nonBlank {
                         InfoRow(
                             icon: "chart.line.uptrend.xyaxis",
                             iconColor: .green,
                             title: "Průměr předmětu",
-                            subtitle: avg
+                            subtitle: average
                         )
                     }
 
-                    if let rank = mark.classRankText?.trimmingCharacters(in: .whitespacesAndNewlines), !rank.isEmpty {
+                    if let rank = mark.classRankText?.nonBlank {
                         InfoRow(
                             icon: "person.3.fill",
                             iconColor: .cyan,
@@ -540,46 +406,12 @@ struct MarkDetailView: View {
                     }
                 }
 
-                if let theme = mark.theme?.trimmingCharacters(in: .whitespacesAndNewlines), !theme.isEmpty {
-                    Divider()
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "text.book.closed.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Text("Téma")
-                                .font(.caption2)
-                                .bold()
-                                .foregroundStyle(.secondary)
-                        }
-
-                        Text(theme)
-                            .font(.body)
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                if let theme = mark.theme?.nonBlank {
+                    DetailTextSection(icon: "text.book.closed.fill", title: "Téma", text: theme)
                 }
 
-                if let note = subjectNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
-                    Divider()
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "info.circle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Text("Poznámka k předmětu")
-                                .font(.caption2)
-                                .bold()
-                                .foregroundStyle(.secondary)
-                        }
-
-                        Text(note)
-                            .font(.body)
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                if let note = item.subjectNote?.nonBlank {
+                    DetailTextSection(icon: "info.circle.fill", title: "Poznámka k předmětu", text: note)
                 }
             }
             .padding(.horizontal, 4)

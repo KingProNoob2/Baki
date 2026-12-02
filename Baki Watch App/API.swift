@@ -1,5 +1,4 @@
 import Foundation
-import SwiftUI
 import WatchConnectivity
 import WidgetKit
 import KeychainSwift
@@ -31,14 +30,10 @@ struct CredentialStorage {
 
     static var tokenExpiresAt: Date? {
         get {
-            let ts = defaults?.double(forKey: "tokenExpiresAt") ?? UserDefaults.standard.double(forKey: "tokenExpiresAt")
+            let ts = defaults?.double(forKey: "tokenExpiresAt") ?? 0
             return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
         }
-        set {
-            let ts = newValue?.timeIntervalSince1970 ?? 0
-            defaults?.set(ts, forKey: "tokenExpiresAt")
-            UserDefaults.standard.set(ts, forKey: "tokenExpiresAt")
-        }
+        set { defaults?.set(newValue?.timeIntervalSince1970 ?? 0, forKey: "tokenExpiresAt") }
     }
 
     static var hasValidSession: Bool {
@@ -72,7 +67,6 @@ struct CredentialStorage {
         defaults?.removeObject(forKey: "refreshToken")
         defaults?.removeObject(forKey: "cachedTimetable")
         defaults?.removeObject(forKey: "tokenExpiresAt")
-        UserDefaults.standard.removeObject(forKey: "tokenExpiresAt")
         APICache.shared.clearAll()
         keychain.delete("baseURL")
         keychain.delete("bearer")
@@ -185,26 +179,13 @@ final class BakiClient {
             base.removeLast()
         }
 
-        guard let parsed = URL(string: base),
-              let scheme = parsed.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              !(parsed.host?.isEmpty ?? true),
-              let url = URL(string: base + "/api/login") else {
-            throw APIError.invalidURL
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.setValue("cs-CZ,cs;q=0.9", forHTTPHeaderField: "Accept-Language")
-
-        let bodyParams = [
-            "client_id": "ANDR",
+        guard let request = tokenRequest(base: base, params: [
             "grant_type": "password",
             "username": username,
             "password": password
-        ]
-        request.httpBody = formBody(bodyParams)
+        ]) else {
+            throw APIError.invalidURL
+        }
 
         let (data, response) = try await session.data(for: request)
 
@@ -291,24 +272,14 @@ final class BakiClient {
     }
 
     private func performRefresh(generation: Int) async -> Bool {
-        let base = CredentialStorage.baseURL
         let refreshToken = CredentialStorage.refreshToken
-        guard !base.isEmpty, !refreshToken.isEmpty,
-              let url = URL(string: base + "/api/login") else {
+        guard !refreshToken.isEmpty,
+              let request = tokenRequest(base: CredentialStorage.baseURL, params: [
+                  "grant_type": "refresh_token",
+                  "refresh_token": refreshToken
+              ]) else {
             return false
         }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.setValue("cs-CZ,cs;q=0.9", forHTTPHeaderField: "Accept-Language")
-
-        let bodyParams = [
-            "client_id": "ANDR",
-            "grant_type": "refresh_token",
-            "refresh_token": refreshToken
-        ]
-        request.httpBody = formBody(bodyParams)
 
         do {
             let (data, response) = try await session.data(for: request)
@@ -319,6 +290,7 @@ final class BakiClient {
                 return false
             }
             if http.statusCode == 400 || http.statusCode == 401 {
+                // Another process (the widget) may have rotated the refresh token meanwhile.
                 let latestRefresh = CredentialStorage.refreshToken
                 if !latestRefresh.isEmpty && latestRefresh != refreshToken {
                     return !CredentialStorage.bearer.isEmpty
@@ -343,14 +315,8 @@ final class BakiClient {
         }
     }
 
-    private static let mondayFirstCalendar: Calendar = {
-        var cal = Calendar(identifier: .gregorian)
-        cal.firstWeekday = 2
-        return cal
-    }()
-
     private func timetableCacheKey(for date: Date) -> String {
-        let weekStart = Self.mondayFirstCalendar.dateInterval(of: .weekOfYear, for: date)?.start ?? date
+        let weekStart = BakiDate.mondayFirstCalendar.dateInterval(of: .weekOfYear, for: date)?.start ?? date
         return "timetable_\(BakiDate.string(from: weekStart))"
     }
 
@@ -361,27 +327,20 @@ final class BakiClient {
            let decoded = try? JSONDecoder().decode(TimetableResponse.self, from: data) {
             return decoded
         }
-        if let week = Self.mondayFirstCalendar.dateInterval(of: .weekOfYear, for: date),
+        if let week = BakiDate.mondayFirstCalendar.dateInterval(of: .weekOfYear, for: date),
            let cached = CredentialStorage.cachedTimetable,
-           cached.days.contains(where: { BakiDate.parse($0.date).map(week.contains) == true }) {
+           cached.days.contains(where: { guard let d = BakiDate.parse($0.date) else { return false }; return d >= week.start && d < week.end }) {
             return cached
         }
         return nil
     }
 
-    func fetchTimetable(
-        date: Date? = nil,
-        updatesCache: Bool = true,
-        fallbackToCache: Bool = true
-    ) async throws -> TimetableResponse {
+    func fetchTimetable(date: Date? = nil, updatesCache: Bool = true) async throws -> TimetableResponse {
         let targetDate = date ?? Date()
-        let dateStr = BakiDate.string(from: targetDate)
-        let path = "/api/3/timetable/actual?date=\(dateStr)"
         let (data, fromCache) = try await fetchCachedData(
-            path: path,
+            path: "/api/3/timetable/actual?date=\(BakiDate.string(from: targetDate))",
             method: "GET",
-            cacheKey: timetableCacheKey(for: targetDate),
-            fallbackToCache: fallbackToCache
+            cacheKey: timetableCacheKey(for: targetDate)
         )
 
         let response = try JSONDecoder().decode(TimetableResponse.self, from: data)
@@ -400,13 +359,8 @@ final class BakiClient {
         return try? JSONDecoder().decode(MarksResponse.self, from: data)
     }
 
-    func fetchMarks(fallbackToCache: Bool = true) async throws -> MarksResponse {
-        let (data, _) = try await fetchCachedData(
-            path: "/api/3/marks",
-            method: "GET",
-            cacheKey: "marks",
-            fallbackToCache: fallbackToCache
-        )
+    func fetchMarks() async throws -> MarksResponse {
+        let (data, _) = try await fetchCachedData(path: "/api/3/marks", method: "GET", cacheKey: "marks")
         return try JSONDecoder().decode(MarksResponse.self, from: data)
     }
 
@@ -431,13 +385,11 @@ final class BakiClient {
         return try? decodeMessages(from: data)
     }
 
-    func fetchMessages(type: MessageType, fallbackToCache: Bool = true) async throws -> [KomensMessage] {
-        let path = "/api/3/komens/messages/\(type.rawValue)"
+    func fetchMessages(type: MessageType) async throws -> [KomensMessage] {
         let (data, _) = try await fetchCachedData(
-            path: path,
+            path: "/api/3/komens/messages/\(type.rawValue)",
             method: "POST",
-            cacheKey: "messages_\(type.rawValue)",
-            fallbackToCache: fallbackToCache
+            cacheKey: "messages_\(type.rawValue)"
         )
         return try decodeMessages(from: data)
     }
@@ -448,13 +400,11 @@ final class BakiClient {
         return try? JSONDecoder().decode(HomeworksResponse.self, from: data).homeworks ?? []
     }
 
-    func fetchHomeworks(from: Date, to: Date, fallbackToCache: Bool = true) async throws -> [Homework] {
-        let path = "/api/3/homeworks?from=\(BakiDate.string(from: from))&to=\(BakiDate.string(from: to))"
+    func fetchHomeworks(from: Date, to: Date) async throws -> [Homework] {
         let (data, _) = try await fetchCachedData(
-            path: path,
+            path: "/api/3/homeworks?from=\(BakiDate.string(from: from))&to=\(BakiDate.string(from: to))",
             method: "GET",
-            cacheKey: "homeworks",
-            fallbackToCache: fallbackToCache
+            cacheKey: "homeworks"
         )
         return try JSONDecoder().decode(HomeworksResponse.self, from: data).homeworks ?? []
     }
@@ -472,28 +422,17 @@ final class BakiClient {
         _ = try await performAuthorizedRequest(path: "/api/3/komens/message/\(encodedId)/mark-as-read", method: "PUT")
     }
 
-    private func fetchCachedData(
-        path: String,
-        method: String,
-        cacheKey: String,
-        fallbackToCache: Bool
-    ) async throws -> (data: Data, fromCache: Bool) {
+    /// Fetches `path` and caches the response. When the request fails (other than by cancellation
+    /// or an expired login) the last cached response is returned instead, flagged `fromCache`.
+    private func fetchCachedData(path: String, method: String, cacheKey: String) async throws -> (data: Data, fromCache: Bool) {
         let generation = sessionGeneration
         do {
             let data = try await performAuthorizedRequest(path: path, method: method)
-            guard sessionGeneration == generation, CredentialStorage.hasValidSession else {
-                throw CancellationError()
-            }
             APICache.shared.store(data, forKey: cacheKey)
             return (data, false)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            throw urlError
-        } catch APIError.unauthorized {
-            throw APIError.unauthorized
         } catch {
-            if fallbackToCache,
+            let isUnauthorized = if case APIError.unauthorized = error { true } else { false }
+            if !error.isCancellation, !isUnauthorized,
                sessionGeneration == generation,
                CredentialStorage.hasValidSession,
                let cached = APICache.shared.data(forKey: cacheKey) {
@@ -503,48 +442,52 @@ final class BakiClient {
         }
     }
 
+    /// Sends an authorized request; on 401 refreshes the token once and retries.
+    /// Throws `CancellationError` when the session changed (sign-out/sign-in) meanwhile.
     private func performAuthorizedRequest(path: String, method: String) async throws -> Data {
         let generation = sessionGeneration
         let base = CredentialStorage.baseURL
-        guard !base.isEmpty,
-              let parsedBase = URL(string: base),
-              let scheme = parsedBase.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              !(parsedBase.host?.isEmpty ?? true),
-              let url = URL(string: base + path) else {
+        guard Self.isValidBaseURL(base), let url = URL(string: base + path) else {
             throw APIError.invalidURL
         }
 
-        let initialBearer = CredentialStorage.bearer
+        func send() async throws -> (bearer: String, data: Data, response: URLResponse) {
+            let bearer = CredentialStorage.bearer
+            var request = URLRequest(url: url)
+            request.httpMethod = method
+            request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+            request.setValue("cs-CZ,cs;q=0.9", forHTTPHeaderField: "Accept-Language")
+            let (data, response) = try await session.data(for: request)
+            guard sessionGeneration == generation else { throw CancellationError() }
+            return (bearer, data, response)
+        }
+
+        let first = try await send()
+        guard (first.response as? HTTPURLResponse)?.statusCode == 401 else {
+            return try validated(first.data, first.response)
+        }
+        let refreshed = await refreshSession(failingToken: first.bearer)
+        guard sessionGeneration == generation else { throw CancellationError() }
+        guard refreshed else { throw APIError.unauthorized }
+        let retry = try await send()
+        return try validated(retry.data, retry.response)
+    }
+
+    /// True for an http(s) URL with a host.
+    private static func isValidBaseURL(_ base: String) -> Bool {
+        guard let url = URL(string: base), let scheme = url.scheme?.lowercased() else { return false }
+        return (scheme == "http" || scheme == "https") && !(url.host?.isEmpty ?? true)
+    }
+
+    /// POST /api/login with the given grant parameters (password login or token refresh).
+    private func tokenRequest(base: String, params: [String: String]) -> URLRequest? {
+        guard Self.isValidBaseURL(base), let url = URL(string: base + "/api/login") else { return nil }
         var request = URLRequest(url: url)
-        request.httpMethod = method
-        request.setValue("Bearer \(initialBearer)", forHTTPHeaderField: "Authorization")
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.setValue("cs-CZ,cs;q=0.9", forHTTPHeaderField: "Accept-Language")
-
-        let (data, response) = try await session.data(for: request)
-        guard sessionGeneration == generation else {
-            throw CancellationError()
-        }
-        if let http = response as? HTTPURLResponse, http.statusCode == 401 {
-            let refreshed = await refreshSession(failingToken: initialBearer)
-            guard sessionGeneration == generation else {
-                throw CancellationError()
-            }
-            guard refreshed else {
-                throw APIError.unauthorized
-            }
-            var retryRequest = URLRequest(url: url)
-            retryRequest.httpMethod = method
-            retryRequest.setValue("Bearer \(CredentialStorage.bearer)", forHTTPHeaderField: "Authorization")
-            retryRequest.setValue("cs-CZ,cs;q=0.9", forHTTPHeaderField: "Accept-Language")
-            let (retryData, retryResponse) = try await session.data(for: retryRequest)
-            guard sessionGeneration == generation else {
-                throw CancellationError()
-            }
-            return try validated(retryData, retryResponse)
-        }
-
-        return try validated(data, response)
+        request.httpBody = formBody(params.merging(["client_id": "ANDR"]) { current, _ in current })
+        return request
     }
 
     private func validated(_ data: Data, _ response: URLResponse) throws -> Data {
@@ -575,6 +518,19 @@ final class BakiClient {
 }
 
 enum BakiDate {
+    static let mondayFirstCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.firstWeekday = 2
+        return calendar
+    }()
+
+    /// The date the timetable is shown for: today, or the coming Monday on weekends.
+    static func timetableAnchorDate(now: Date = Date()) -> Date {
+        let weekday = Calendar.current.component(.weekday, from: now) // 1 = Sunday, 7 = Saturday
+        let daysAhead = weekday == 7 ? 2 : (weekday == 1 ? 1 : 0)
+        return Calendar.current.date(byAdding: .day, value: daysAhead, to: now) ?? now
+    }
+
     private static let isoFractional: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -651,101 +607,6 @@ enum BakiDate {
     }
 }
 
-struct WatchErrorView: View {
-    let message: String
-    let retry: () -> Void
-
-    var body: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "wifi.exclamationmark")
-                .font(.title3)
-                .foregroundStyle(.secondary)
-            Text(message)
-                .font(.footnote)
-                .multilineTextAlignment(.center)
-            Button("Zkusit znovu", action: retry)
-                .tint(.blue)
-        }
-        .padding()
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-struct InfoRow: View {
-    let icon: String
-    let iconColor: Color
-    let title: String
-    let subtitle: String?
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .foregroundStyle(iconColor)
-                .frame(width: 18)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.caption)
-                    .bold()
-
-                if let subtitle = subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-}
-
-struct BakiHeaderModifier: ViewModifier {
-    let title: String
-    var blurred: Bool = false
-
-    func body(content: Content) -> some View {
-        content
-            .overlay(alignment: .top) {
-                Text(title)
-                    .font(.title3)
-                    .bold()
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 16)
-                    .padding(.bottom, 8)
-                    .background(blurred ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(.clear))
-                    .allowsHitTesting(false)
-            }
-            .ignoresSafeArea(edges: .top)
-            ._statusBarHidden(true)
-    }
-}
-
-extension View {
-    func bakiHeader(_ title: String, blurred: Bool = false) -> some View {
-        modifier(BakiHeaderModifier(title: title, blurred: blurred))
-    }
-}
-
-struct SkeletonPulseModifier: ViewModifier {
-    @State private var isPulsing = false
-
-    func body(content: Content) -> some View {
-        content
-            .redacted(reason: .placeholder)
-            .opacity(isPulsing ? 0.45 : 0.95)
-            .onAppear {
-                withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
-                    isPulsing = true
-                }
-            }
-    }
-}
-
-extension View {
-    func skeletonPulse() -> some View {
-        modifier(SkeletonPulseModifier())
-    }
-}
-
 @MainActor
 final class PhoneLinkManager: NSObject, WCSessionDelegate {
     static let shared = PhoneLinkManager()
@@ -778,35 +639,27 @@ final class PhoneLinkManager: NSObject, WCSessionDelegate {
         activity.becomeCurrent()
         self.currentActivity = activity
 
-        if WCSession.isSupported() {
-            let session = WCSession.default
-            let payload: [String: String] = [
-                "action": "openURL",
-                "url": url.absoluteString
-            ]
-            if session.activationState != .activated {
-                pendingPayload = payload
-                session.activate()
-                return
-            }
+        guard WCSession.isSupported() else { return }
+        let payload = ["action": "openURL", "url": url.absoluteString]
+        if WCSession.default.activationState == .activated {
             pendingPayload = nil
-            let message: [String: Any] = payload
-            if session.isReachable {
-                session.sendMessage(message, replyHandler: nil) { [weak session] _ in
-                    session?.transferUserInfo(message)
-                }
-            } else {
-                session.transferUserInfo(message)
-            }
+            send(payload)
+        } else {
+            pendingPayload = payload
+            WCSession.default.activate()
         }
     }
 
     private func flushPendingPayload() {
         guard let payload = pendingPayload else { return }
         pendingPayload = nil
-        guard WCSession.isSupported() else { return }
+        guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
+        send(payload)
+    }
+
+    /// Sends live when the phone is reachable, otherwise (or if that fails) queues it as user info.
+    private func send(_ payload: [String: String]) {
         let session = WCSession.default
-        guard session.activationState == .activated else { return }
         let message: [String: Any] = payload
         if session.isReachable {
             session.sendMessage(message, replyHandler: nil) { [weak session] _ in

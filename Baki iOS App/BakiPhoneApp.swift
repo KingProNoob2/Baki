@@ -30,34 +30,33 @@ struct BakiPhoneApp: App {
 
     var body: some Scene {
         WindowGroup {
-            #if os(macOS)
-            RootView { MacMainView() }
-                .formStyle(.grouped)
-                .frame(minWidth: 980, minHeight: 620)
-                .preferredColorScheme(appearance.colorScheme)
-            #else
-            RootView { MainTabView() }
-                .formStyle(.grouped)
-                .preferredColorScheme(appearance.colorScheme)
-                .onChange(of: scenePhase) { _, newPhase in
-                    switch newPhase {
-                    case .background:
-                        NotificationService.shared.stopForegroundPolling()
-                        NotificationService.shared.scheduleBackgroundRefresh()
-                    case .inactive:
-                        NotificationService.shared.stopForegroundPolling()
-                    case .active:
-                        NotificationService.shared.startForegroundPolling()
-                        Task {
-                            await PushService.shared.syncIfNeeded()
-                            await NotificationService.shared.refreshAuthorizationStatus()
-                            await NotificationService.shared.checkOnForegroundIfStale()
+            Group {
+                #if os(macOS)
+                RootView { MacMainView() }
+                    .frame(minWidth: 980, minHeight: 620)
+                #else
+                RootView { MainTabView() }
+                    .onChange(of: scenePhase) { _, newPhase in
+                        switch newPhase {
+                        case .background:
+                            NotificationService.shared.stopForegroundPolling()
+                            NotificationService.shared.scheduleBackgroundRefresh()
+                        case .inactive:
+                            NotificationService.shared.stopForegroundPolling()
+                        case .active:
+                            NotificationService.shared.startForegroundPolling()
+                            Task {
+                                await PushService.shared.syncIfNeeded()
+                                await NotificationService.shared.checkOnForegroundIfStale()
+                            }
+                        default:
+                            break
                         }
-                    default:
-                        break
                     }
-                }
-            #endif
+                #endif
+            }
+            .formStyle(.grouped)
+            .preferredColorScheme(appearance.colorScheme)
         }
         #if os(macOS)
         .commands { BakiCommands() }

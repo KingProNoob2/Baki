@@ -1,11 +1,49 @@
 import Foundation
 
+/// Lenient decoding for fields the school servers send in inconsistent JSON types.
+extension KeyedDecodingContainer {
+    /// An integer sent as a number (fractions are dropped) or as a numeric string.
+    nonisolated func lenientInt(forKey key: Key) -> Int? {
+        if let value = try? decodeIfPresent(Int.self, forKey: key) {
+            return value
+        }
+        if let value = try? decodeIfPresent(Double.self, forKey: key) {
+            return Int(exactly: value.rounded(.towardZero))
+        }
+        if let value = try? decodeIfPresent(String.self, forKey: key) {
+            return Int(value.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+
+    /// A number sent as a number or as a string, with either "." or "," as the decimal separator.
+    nonisolated func lenientDouble(forKey key: Key) -> Double? {
+        if let value = try? decodeIfPresent(Double.self, forKey: key) {
+            return value
+        }
+        if let value = try? decodeIfPresent(String.self, forKey: key) {
+            return Double(value.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: "."))
+        }
+        return nil
+    }
+
+    /// Text sent as a string or as an integer.
+    nonisolated func lenientString(forKey key: Key) -> String? {
+        if let value = try? decodeIfPresent(String.self, forKey: key) {
+            return value
+        }
+        return (try? decodeIfPresent(Int.self, forKey: key)).map(String.init)
+    }
+}
+
 struct Subject: Codable, Identifiable {
     let id: String
     let abbrev: String
     let name: String
 
     var displayName: String { abbrev.isEmpty ? name : abbrev }
+    /// The full name, or the abbreviation when the school left the name empty.
+    var fullName: String { name.isEmpty ? abbrev : name }
 
     enum CodingKeys: String, CodingKey {
         case id = "Id"
@@ -63,12 +101,8 @@ struct Room: Codable, Identifiable {
     }
 }
 
-struct TimetableResponse: Codable {
-    let hours: [Hour]
+struct TimetableResponse: Decodable {
     let days: [Day]
-    let subjects: [Subject]?
-    let teachers: [Teacher]?
-    let rooms: [Room]?
 
     private let hoursById: [Int: Hour]
     private let subjectsById: [String: Subject]
@@ -90,16 +124,11 @@ struct TimetableResponse: Codable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        hours = try container.decode([Hour].self, forKey: .hours)
         days = try container.decode([Day].self, forKey: .days)
-        subjects = try container.decodeIfPresent([Subject].self, forKey: .subjects)
-        teachers = try container.decodeIfPresent([Teacher].self, forKey: .teachers)
-        rooms = try container.decodeIfPresent([Room].self, forKey: .rooms)
-
-        hoursById = Self.index(hours, by: \.id)
-        subjectsById = Self.index(subjects ?? [], by: \.id)
-        teachersById = Self.index(teachers ?? [], by: \.id)
-        roomsById = Self.index(rooms ?? [], by: \.id)
+        hoursById = Self.index(try container.decode([Hour].self, forKey: .hours), by: \.id)
+        subjectsById = Self.index(try container.decodeIfPresent([Subject].self, forKey: .subjects) ?? [], by: \.id)
+        teachersById = Self.index(try container.decodeIfPresent([Teacher].self, forKey: .teachers) ?? [], by: \.id)
+        roomsById = Self.index(try container.decodeIfPresent([Room].self, forKey: .rooms) ?? [], by: \.id)
     }
 
     private static func index<T, Key: Hashable>(_ items: [T], by key: KeyPath<T, Key>) -> [Key: T] {
@@ -113,29 +142,27 @@ struct Hour: Codable, Identifiable {
     let beginTime: String
     let endTime: String
 
+    /// Hour and minute of an "HH:mm" time.
+    private static func clockTime(_ text: String) -> (hour: Int, minute: Int)? {
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
+        guard parts.count >= 2, let hour = Int(parts[0]), let minute = Int(parts[1]) else { return nil }
+        return (hour, minute)
+    }
+
     func dates(on baseDate: Date) -> (start: Date, end: Date)? {
-        let beg = beginTime.split(separator: ":")
-        let end = endTime.split(separator: ":")
-        guard beg.count >= 2, end.count >= 2,
-              let bH = Int(beg[0]), let bM = Int(beg[1]),
-              let eH = Int(end[0]), let eM = Int(end[1]),
-              let s = Calendar.current.date(bySettingHour: bH, minute: bM, second: 0, of: baseDate),
-              let e = Calendar.current.date(bySettingHour: eH, minute: eM, second: 0, of: baseDate) else {
+        guard let begin = Self.clockTime(beginTime), let end = Self.clockTime(endTime),
+              let s = Calendar.current.date(bySettingHour: begin.hour, minute: begin.minute, second: 0, of: baseDate),
+              let e = Calendar.current.date(bySettingHour: end.hour, minute: end.minute, second: 0, of: baseDate) else {
             return nil
         }
         return (s, e)
     }
 
+    /// Start and end as minutes since midnight; nil unless the hour ends after it starts.
     var minuteRange: (start: Int, end: Int)? {
-        let beg = beginTime.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
-        let end = endTime.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
-        guard beg.count >= 2, end.count >= 2,
-              let bH = Int(beg[0]), let bM = Int(beg[1]),
-              let eH = Int(end[0]), let eM = Int(end[1]) else {
-            return nil
-        }
-        let start = bH * 60 + bM
-        let finish = eH * 60 + eM
+        guard let begin = Self.clockTime(beginTime), let end = Self.clockTime(endTime) else { return nil }
+        let start = begin.hour * 60 + begin.minute
+        let finish = end.hour * 60 + end.minute
         guard finish > start else { return nil }
         return (start, finish)
     }
@@ -149,7 +176,7 @@ struct Hour: Codable, Identifiable {
 }
 
 struct Day: Codable, Identifiable {
-    var id: String { date }
+    var id: String { date.isEmpty ? "dow-\(dayOfWeek)" : date }
     let atoms: [Atom]
     let dayOfWeek: Int
     let date: String
@@ -175,6 +202,15 @@ struct Day: Codable, Identifiable {
         case date = "Date"
         case dayDescription = "DayDescription"
         case dayType = "DayType"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        atoms = (try? c.decodeIfPresent([Atom].self, forKey: .atoms)) ?? []
+        dayOfWeek = (try? c.decodeIfPresent(Int.self, forKey: .dayOfWeek)) ?? 0
+        date = (try? c.decodeIfPresent(String.self, forKey: .date)) ?? ""
+        dayDescription = try? c.decodeIfPresent(String.self, forKey: .dayDescription)
+        dayType = try? c.decodeIfPresent(String.self, forKey: .dayType)
     }
 }
 
@@ -206,21 +242,14 @@ struct Atom: Codable, Identifiable {
 struct Change: Codable {
     let changeType: String?
     let description: String?
-    let time: String?
     let typeName: String?
 
     var displayDescription: String {
-        let raw = [description, typeName, changeType]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty }
-        return raw.map(Self.localizeCzech) ?? "Změna výuky"
+        [description, typeName, changeType].firstNonEmpty.map(Self.localizeCzech) ?? "Změna výuky"
     }
 
     var displayTypeName: String {
-        let raw = [typeName, changeType]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty }
-        return raw.map(Self.localizeCzech) ?? "Změna rozvrhu"
+        [typeName, changeType].firstNonEmpty.map(Self.localizeCzech) ?? "Změna rozvrhu"
     }
 
     var isCancelled: Bool {
@@ -296,7 +325,6 @@ struct Change: Codable {
     enum CodingKeys: String, CodingKey {
         case changeType = "ChangeType"
         case description = "Description"
-        case time = "Time"
         case typeName = "TypeName"
     }
 }
@@ -364,13 +392,7 @@ struct Mark: Codable, Identifiable {
         self.caption = try? container.decodeIfPresent(String.self, forKey: .caption)
         self.theme = try? container.decodeIfPresent(String.self, forKey: .theme)
         self.markText = try? container.decodeIfPresent(String.self, forKey: .markText)
-        if let intWeight = try? container.decodeIfPresent(Int.self, forKey: .weight) {
-            self.weight = intWeight
-        } else if let doubleWeight = try? container.decodeIfPresent(Double.self, forKey: .weight) {
-            self.weight = Int(doubleWeight)
-        } else {
-            self.weight = nil
-        }
+        self.weight = container.lenientInt(forKey: .weight)
         self.isNew = try? container.decodeIfPresent(Bool.self, forKey: .isNew)
         self.calculatedMarkText = try? container.decodeIfPresent(String.self, forKey: .calculatedMarkText)
         self.classRankText = try? container.decodeIfPresent(String.self, forKey: .classRankText)
@@ -391,6 +413,7 @@ struct KomensMessage: Codable, Identifiable {
     let text: String?
     let sentDate: String?
     let dateFrom: String?
+    let dateTo: String?
     var read: Bool?
     let sender: KomensSender?
     let relevantName: String?
@@ -399,9 +422,15 @@ struct KomensMessage: Codable, Identifiable {
     let canAnswer: Bool?
     let confirmed: Bool?
     let lifeTime: String?
+    let type: String?
 
     var awaitsConfirmation: Bool {
-        (canConfirm == true && confirmed != true) || lifeTime?.caseInsensitiveCompare("ToConfirm") == .orderedSame && confirmed != true
+        confirmed != true && (canConfirm == true || lifeTime?.caseInsensitiveCompare("ToConfirm") == .orderedSame)
+    }
+
+    /// The sender's name, falling back to the message's "relevant" person.
+    var senderName: String? {
+        [sender?.name, relevantName].firstNonEmpty
     }
 
     var isUnread: Bool {
@@ -426,6 +455,7 @@ struct KomensMessage: Codable, Identifiable {
         case text = "Text"
         case sentDate = "SentDate"
         case dateFrom = "DateFrom"
+        case dateTo = "DateTo"
         case read = "Read"
         case sender = "Sender"
         case relevantName = "RelevantName"
@@ -434,6 +464,7 @@ struct KomensMessage: Codable, Identifiable {
         case canAnswer = "CanAnswer"
         case confirmed = "Confirmed"
         case lifeTime = "LifeTime"
+        case type = "Type"
     }
 }
 
@@ -525,21 +556,16 @@ struct KomensRecipient: Decodable, Identifiable, Hashable {
     var id: String { code }
     let code: String
     let isDefault: Bool?
-    let abbreviation: String?
     let displayName: String?
     let name: String?
 
     var title: String {
-        let display = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !display.isEmpty { return display }
-        let name = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return name.isEmpty ? code : name
+        [displayName, name].firstNonEmpty ?? code
     }
 
     enum CodingKeys: String, CodingKey {
         case code = "Code"
         case isDefault = "IsDefault"
-        case abbreviation = "Abbreviation"
         case displayName = "DisplayName"
         case name = "Name"
     }
@@ -557,7 +583,6 @@ struct NewKomensMessage: Encodable {
     var copyForClassTeacher = false
     var copyForParent = false
     var emailNotification = false
-    var sendAsDirector = false
     var requireConfirmation = false
 
     enum CodingKeys: String, CodingKey {
@@ -595,7 +620,7 @@ struct NewKomensMessage: Encodable {
         try container.encode(copyForClassTeacher, forKey: .copyForClassTeacher)
         try container.encode(copyForParent, forKey: .copyForParent)
         try container.encode(emailNotification, forKey: .emailNotification)
-        try container.encode(sendAsDirector, forKey: .sendAsDirector)
+        try container.encode(false, forKey: .sendAsDirector)
         try container.encode(requireConfirmation, forKey: .requireConfirmation)
         try container.encodeNil(forKey: .typeOfRatingId)
         try container.encodeNil(forKey: .scale)
@@ -633,10 +658,7 @@ struct Homework: Decodable, Identifiable {
     var isClosed: Bool { closed == true }
 
     var subjectName: String {
-        let name = subject?.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !name.isEmpty { return name }
-        let abbrev = subject?.abbrev?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return abbrev.isEmpty ? "Úkol" : abbrev
+        [subject?.name, subject?.abbrev].firstNonEmpty ?? "Úkol"
     }
 
     var contentText: String {
@@ -762,6 +784,176 @@ struct SubjectAbsence: Decodable, Identifiable {
     }
 }
 
+struct StudentTimetableAbsenceResponse: Decodable, Sendable {
+    let days: [StudentTimetableAbsenceDay]
+
+    enum CodingKeys: String, CodingKey {
+        case days = "Days"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        days = (try? c.decodeIfPresent([StudentTimetableAbsenceDay].self, forKey: .days)) ?? []
+    }
+}
+
+struct StudentTimetableAbsenceStudent: Decodable, Sendable {
+    let id: String?
+    let name: String?
+    let abbrev: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id = "Id"
+        case name = "Name"
+        case abbrev = "Abbrev"
+    }
+}
+
+struct StudentTimetableAbsenceDay: Decodable, Sendable {
+    let date: String
+    let absences: [StudentLessonAbsence]
+
+    var parsedDate: Date? { BakiDate.parse(date) }
+
+    enum CodingKeys: String, CodingKey {
+        case date = "Date"
+        case absences = "Absences"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        date = (try? c.decode(String.self, forKey: .date)) ?? ""
+        absences = (try? c.decodeIfPresent([StudentLessonAbsence].self, forKey: .absences)) ?? []
+    }
+}
+
+struct StudentLessonAbsence: Decodable, Sendable {
+    let minutes: Int?
+    let absentType: String?
+    let hourId: Int?
+    let hourIndex: Int?
+    let start: String?
+    let startMinutes: Int?
+    let duration: Int?
+    let subject: StudentTimetableAbsenceStudent?
+
+    var isOkOrSchool: Bool {
+        let normalized = (absentType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized == "absentok" || normalized == "absentschool" || normalized == "ok" || normalized == "school"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case minutes = "Minutes"
+        case absentType = "AbsentType"
+        case hourId = "HourId"
+        case hourIndex = "HourIndex"
+        case start = "Start"
+        case duration = "Duration"
+        case subject = "Subject"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        minutes = c.lenientInt(forKey: .minutes)
+        absentType = try? c.decodeIfPresent(String.self, forKey: .absentType)
+        hourId = c.lenientInt(forKey: .hourId)
+        hourIndex = c.lenientInt(forKey: .hourIndex)
+        // "Start" is either minutes since midnight or an "HH:mm" string.
+        startMinutes = c.lenientInt(forKey: .start)
+        start = try? c.decodeIfPresent(String.self, forKey: .start)
+        duration = c.lenientInt(forKey: .duration)
+        subject = try? c.decodeIfPresent(StudentTimetableAbsenceStudent.self, forKey: .subject)
+    }
+}
+
+struct EventsResponse: Codable {
+    let events: [BakiEvent]?
+
+    enum CodingKeys: String, CodingKey {
+        case events = "Events"
+    }
+}
+
+struct BakiEventEntity: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let abbrev: String?
+    let name: String?
+
+    var displayName: String? {
+        [name, abbrev].compactMap { $0?.nonEmptyTrimmed }.first { $0 != "()" }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id = "Id"
+        case abbrev = "Abbrev"
+        case name = "Name"
+    }
+}
+
+struct BakiEvent: Codable, Identifiable, Sendable {
+    let id: String
+    let title: String?
+    let description: String?
+    let times: [BakiEventTime]?
+    let eventType: BakiEventType?
+    let classes: [BakiEventEntity]?
+    let teachers: [BakiEventEntity]?
+    let rooms: [BakiEventEntity]?
+    let students: [BakiEventEntity]?
+    let note: String?
+
+    var displayTitle: String {
+        title?.nonEmptyTrimmed ?? "Událost"
+    }
+
+    var plainDescription: String {
+        cleanHTML(description ?? "")
+    }
+
+    var primaryStartDate: Date? {
+        times?.compactMap { BakiDate.parse($0.startTime) }.min()
+    }
+
+    var typeLabel: String? {
+        [eventType?.name, eventType?.abbrev].firstNonEmpty
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id = "Id"
+        case title = "Title"
+        case description = "Description"
+        case times = "Times"
+        case eventType = "EventType"
+        case classes = "Classes"
+        case teachers = "Teachers"
+        case rooms = "Rooms"
+        case students = "Students"
+        case note = "Note"
+    }
+}
+
+struct BakiEventTime: Codable, Sendable {
+    let wholeDay: Bool?
+    let startTime: String?
+    let endTime: String?
+
+    enum CodingKeys: String, CodingKey {
+        case wholeDay = "WholeDay"
+        case startTime = "StartTime"
+        case endTime = "EndTime"
+    }
+}
+
+struct BakiEventType: Codable, Sendable {
+    let abbrev: String?
+    let name: String?
+
+    enum CodingKeys: String, CodingKey {
+        case abbrev = "Abbrev"
+        case name = "Name"
+    }
+}
+
 struct UserEnabledModule: Decodable, Identifiable, Hashable {
     let module: String
     let rights: [String]
@@ -781,6 +973,9 @@ struct UserEnabledModule: Decodable, Identifiable, Hashable {
         case "Gdpr": return "GDPR"
         case "Campaign": return "Informační kanál"
         case "Documents": return "Dokumenty"
+        case "Payments", "ClassFund": return "Třídní fond"
+        case "AccessSystem": return "Přístupový systém"
+        case "WebModules": return "Webové moduly"
         default: return module
         }
     }
@@ -798,6 +993,9 @@ struct UserEnabledModule: Decodable, Identifiable, Hashable {
         case "Gdpr": return "hand.raised"
         case "Campaign": return "megaphone"
         case "Documents": return "doc.text"
+        case "Payments", "ClassFund": return "creditcard"
+        case "AccessSystem": return "sensor.tag.radiowaves.forward"
+        case "WebModules": return "safari"
         default: return "square.grid.2x2"
         }
     }
@@ -823,20 +1021,19 @@ struct UserActualSemester: Decodable, Hashable {
     let to: String?
 
     var displayTitle: String? {
-        let trimmed = semesterId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? nil : "\(trimmed). pololetí"
+        semesterId?.nonEmptyTrimmed.map { "\($0). pololetí" }
     }
 
     @MainActor
     var dateRangeText: String? {
-        let start = from.map { BakiDate.formatCzechDate($0) }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let end = to.map { BakiDate.formatCzechDate($0) }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !start.isEmpty && !end.isEmpty {
-            return "\(start) – \(end)"
+        let start = from.map { BakiDate.formatCzechDate($0) }?.nonEmptyTrimmed
+        let end = to.map { BakiDate.formatCzechDate($0) }?.nonEmptyTrimmed
+        switch (start, end) {
+        case let (start?, end?): return "\(start) – \(end)"
+        case let (start?, nil): return "Od \(start)"
+        case let (nil, end?): return "Do \(end)"
+        case (nil, nil): return nil
         }
-        if !start.isEmpty { return "Od \(start)" }
-        if !end.isEmpty { return "Do \(end)" }
-        return nil
     }
 
     enum CodingKeys: String, CodingKey {
@@ -871,13 +1068,15 @@ struct UserInfo: Decodable {
     let userTypeText: String?
     let studyYear: Int?
     let schoolClass: HomeworkRef?
+    let students: [HomeworkRef]?
+    let campaignCategoryCode: String?
     let enabledModules: [UserEnabledModule]
     let settingModules: UserSettingModules?
 
     var schoolName: String? {
-        let name = schoolOrganizationName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let placeholders = ["název školy", "nazev skoly"]
-        return name.isEmpty || placeholders.contains(name.lowercased()) ? nil : name
+        guard let name = schoolOrganizationName?.nonEmptyTrimmed, !placeholders.contains(name.lowercased()) else { return nil }
+        return name
     }
 
     var displayName: String {
@@ -885,31 +1084,23 @@ struct UserInfo: Decodable {
         return full.split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? full
     }
 
-    var trimmedFullName: String? {
-        let full = fullName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return full.isEmpty ? nil : full
-    }
+    var trimmedFullName: String? { fullName?.nonEmptyTrimmed }
 
-    var trimmedSchoolType: String? {
-        let value = schoolType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return value.isEmpty ? nil : value
-    }
+    var trimmedSchoolType: String? { schoolType?.nonEmptyTrimmed }
 
-    var trimmedUserUID: String? {
-        let value = userUID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return value.isEmpty ? nil : value
+    var trimmedUserUID: String? { userUID?.nonEmptyTrimmed }
+
+    /// The student ID the timetable endpoint expects: the last five characters of the user/student ID.
+    var studentIdForTimetable: String? {
+        (students?.first?.id?.nonEmptyTrimmed ?? trimmedUserUID).map { String($0.suffix(5)) }
     }
 
     var className: String? {
-        let name = (schoolClass?.abbrev ?? schoolClass?.name)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return name?.isEmpty == false ? name : nil
+        (schoolClass?.abbrev ?? schoolClass?.name)?.nonEmptyTrimmed
     }
 
     var displayUserType: String? {
-        let raw = [userTypeText, userType]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty }
-        guard let raw else { return nil }
+        guard let raw = [userTypeText, userType].firstNonEmpty else { return nil }
         switch raw.lowercased() {
         case "student": return "Žák"
         case "parent", "parents": return "Rodič"
@@ -920,9 +1111,7 @@ struct UserInfo: Decodable {
     }
 
     var fullClassName: String? {
-        let full = schoolClass?.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !full.isEmpty { return full }
-        return className
+        schoolClass?.name?.nonEmptyTrimmed ?? className
     }
 
     var actualSemester: UserActualSemester? {
@@ -942,6 +1131,8 @@ struct UserInfo: Decodable {
         case userTypeText = "UserTypeText"
         case studyYear = "StudyYear"
         case schoolClass = "Class"
+        case students = "Students"
+        case campaignCategoryCode = "CampaignCategoryCode"
         case enabledModules = "EnabledModules"
         case settingModules = "SettingModules"
     }
@@ -956,6 +1147,8 @@ struct UserInfo: Decodable {
         self.userTypeText = try? c.decodeIfPresent(String.self, forKey: .userTypeText)
         self.studyYear = try? c.decodeIfPresent(Int.self, forKey: .studyYear)
         self.schoolClass = try? c.decodeIfPresent(HomeworkRef.self, forKey: .schoolClass)
+        self.students = try? c.decodeIfPresent([HomeworkRef].self, forKey: .students)
+        self.campaignCategoryCode = try? c.decodeIfPresent(String.self, forKey: .campaignCategoryCode)
         self.enabledModules = (try? c.decodeIfPresent([UserEnabledModule].self, forKey: .enabledModules)) ?? []
         self.settingModules = try? c.decodeIfPresent(UserSettingModules.self, forKey: .settingModules)
     }
@@ -1021,14 +1214,7 @@ struct CertificateTerm: Decodable, Identifiable {
         self.semesterName = try? container.decodeIfPresent(String.self, forKey: .semesterName)
         self.closed = try? container.decodeIfPresent(Bool.self, forKey: .closed)
         self.achievementText = try? container.decodeIfPresent(String.self, forKey: .achievementText)
-        if let d = try? container.decodeIfPresent(Double.self, forKey: .marksAverage) {
-            self.marksAverage = d
-        } else if let s = try? container.decodeIfPresent(String.self, forKey: .marksAverage),
-                  let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")) {
-            self.marksAverage = d
-        } else {
-            self.marksAverage = nil
-        }
+        self.marksAverage = container.lenientDouble(forKey: .marksAverage)
         self.absentHours = try? container.decodeIfPresent(Int.self, forKey: .absentHours)
         self.notExcusedHours = try? container.decodeIfPresent(Int.self, forKey: .notExcusedHours)
         self.certificateDate = try? container.decodeIfPresent(String.self, forKey: .certificateDate)
@@ -1039,8 +1225,7 @@ struct CertificateTerm: Decodable, Identifiable {
     }
 
     var semesterTitle: String {
-        let sem = semesterName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let semStr = (sem?.isEmpty == false) ? sem! : semester
+        let semStr = semesterName?.nonEmptyTrimmed ?? semester
         let termStr: String
         if semStr.localizedCaseInsensitiveContains("pol") {
             termStr = semStr
@@ -1058,7 +1243,7 @@ struct CertificateTerm: Decodable, Identifiable {
         if let g = grade, g > 0 {
             return "\(g). ročník"
         }
-        if let gn = gradeName?.trimmingCharacters(in: .whitespacesAndNewlines), !gn.isEmpty {
+        if let gn = gradeName?.nonEmptyTrimmed {
             switch gn.lowercased() {
             case "first": return "1. ročník"
             case "second": return "2. ročník"
@@ -1077,14 +1262,15 @@ struct CertificateTerm: Decodable, Identifiable {
         return nil
     }
 
-    func subject(for subjectId: String) -> Subject? {
+    private func subject(for subjectId: String) -> Subject? {
         subjects.first { $0.id == subjectId }
     }
 
     func subjectDisplay(for mark: FinalMark) -> (name: String, abbrev: String?) {
+        // Subject names are trimmed when decoded.
         let subject = subject(for: mark.subjectId)
-        let name = subject?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let abbrev = subject?.abbrev.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let name = subject?.name ?? ""
+        let abbrev = subject?.abbrev ?? ""
         let displayName = !name.isEmpty ? name : (!abbrev.isEmpty ? abbrev : "Předmět")
         let shownAbbrev = !abbrev.isEmpty && abbrev != displayName ? abbrev : nil
         return (displayName, shownAbbrev)
@@ -1169,8 +1355,11 @@ struct SubjectInfo: Decodable, Identifiable, Hashable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         self.subjectAbbrev = ((try? c.decodeIfPresent(String.self, forKey: .subjectAbbrev)) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let tName = (try? c.decodeIfPresent(String.self, forKey: .teacherName))?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.teacherName = tName?.isEmpty == false ? tName : nil
+        self.teacherName = (try? c.decodeIfPresent(String.self, forKey: .teacherName))?.nonEmptyTrimmed
+    }
+
+    func withTeacherName(_ teacherName: String) -> SubjectInfo {
+        SubjectInfo(subjectID: subjectID, subjectName: subjectName, subjectAbbrev: subjectAbbrev, teacherName: teacherName)
     }
 }
 
@@ -1219,5 +1408,434 @@ struct SubjectTheme: Decodable, Hashable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         self.lessonLabel = ((try? c.decodeIfPresent(String.self, forKey: .lessonLabel)) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+// MARK: - Substitutions
+
+struct SubstitutionsResponse: Decodable, Sendable {
+    let from: String?
+    let to: String?
+    let changes: [SubstitutionChange]
+
+    var fromDate: Date? { BakiDate.parse(from) }
+    var toDate: Date? { BakiDate.parse(to) }
+
+    enum CodingKeys: String, CodingKey {
+        case from = "From"
+        case to = "To"
+        case changes = "Changes"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        from = try? c.decodeIfPresent(String.self, forKey: .from)
+        to = try? c.decodeIfPresent(String.self, forKey: .to)
+        changes = (try? c.decodeIfPresent([SubstitutionChange].self, forKey: .changes)) ?? []
+    }
+}
+
+struct SubstitutionChange: Decodable, Identifiable, Hashable, Sendable {
+    var id: String {
+        "\(day ?? "")|\(hours ?? "")|\(changeType ?? "")|\(description ?? "")|\(changeSubject ?? "")|\(time ?? "")"
+    }
+
+    let changeSubject: String?
+    let day: String?
+    let hours: String?
+    let changeType: String?
+    let description: String?
+    let time: String?
+    let typeAbbrev: String?
+    let typeName: String?
+
+    var parsedDay: Date? { BakiDate.parse(day) }
+
+    var localizedChangeType: String {
+        let raw = [typeName, changeType].firstNonEmpty ?? ""
+        switch raw.lowercased() {
+        case "canceled", "cancelled": return "Odpadá"
+        case "added": return "Přidáno"
+        case "removed": return "Vyjmuto"
+        case "roomchanged": return "Změna učebny"
+        case "substitution": return "Suplování"
+        default: return raw.isEmpty ? "Změna" : raw
+        }
+    }
+
+    var displayTitle: String {
+        changeSubject?.nonEmptyTrimmed ?? localizedChangeType
+    }
+
+    var displayDescription: String {
+        description?.nonEmptyTrimmed.map(Change.localizeCzech) ?? localizedChangeType
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case changeSubject = "ChangeSubject"
+        case day = "Day"
+        case hours = "Hours"
+        case changeType = "ChangeType"
+        case description = "Description"
+        case time = "Time"
+        case typeAbbrev = "TypeAbbrev"
+        case typeName = "TypeName"
+    }
+}
+
+// MARK: - Pedagogical Measures
+
+struct PedagogicalMeasuresResponse: Decodable, Sendable {
+    let pedagogicalMeasures: [PedagogicalMeasure]
+
+    enum CodingKeys: String, CodingKey {
+        case pedagogicalMeasures = "PedagogicalMeasures"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pedagogicalMeasures = (try? c.decodeIfPresent([PedagogicalMeasure].self, forKey: .pedagogicalMeasures)) ?? []
+    }
+}
+
+struct PedagogicalMeasure: Decodable, Identifiable, Hashable, Sendable {
+    var id: String {
+        "\(schoolYear ?? "")|\(semester ?? "")|\(date ?? "")|\(typeId ?? "")|\(typeLabel ?? "")|\(text ?? "")"
+    }
+
+    let schoolYear: String?
+    let semester: String?
+    let typeLabel: String?
+    let date: String?
+    let typeId: String?
+    let text: String?
+
+    var parsedDate: Date? { BakiDate.parse(date) }
+
+    var plainText: String {
+        cleanHTML(text ?? "")
+    }
+
+    var isPraise: Bool {
+        let label = typeLabel?.lowercased() ?? ""
+        let code = typeId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return label.contains("pochval") || code.hasPrefix("p")
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case schoolYear = "SchoolYear"
+        case semester = "Semester"
+        case typeLabel = "TypeLabel"
+        case date = "Date"
+        case typeId = "TypeId"
+        case text = "Text"
+    }
+}
+
+// MARK: - Class Fund / Payments
+
+struct ClassFundSummary: Decodable, Sendable {
+    let studentNameWithClass: String?
+    let balance: Double
+    let spent: Double
+
+    enum CodingKeys: String, CodingKey {
+        case studentNameWithClass = "StudentNameWithClass"
+        case balance = "Balance"
+        case spent = "Spent"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        studentNameWithClass = try? c.decodeIfPresent(String.self, forKey: .studentNameWithClass)
+        balance = (try? c.decodeIfPresent(Double.self, forKey: .balance)) ?? 0
+        spent = (try? c.decodeIfPresent(Double.self, forKey: .spent)) ?? 0
+    }
+}
+
+struct ClassFundResponse: Decodable, Sendable {
+    let monthlyData: [ClassFundMonth]
+
+    enum CodingKeys: String, CodingKey {
+        case monthlyData = "MonthlyData"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        monthlyData = (try? c.decodeIfPresent([ClassFundMonth].self, forKey: .monthlyData)) ?? []
+    }
+}
+
+struct ClassFundMonth: Decodable, Identifiable, Sendable {
+    var id: String { date }
+    let date: String
+    let monthlyBalance: Double
+    let items: [ClassFundItem]
+
+    var parsedDate: Date? { BakiDate.parse(date) }
+
+    enum CodingKeys: String, CodingKey {
+        case date = "Date"
+        case monthlyBalance = "MonthlyBalance"
+        case items = "Items"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        date = (try? c.decode(String.self, forKey: .date)) ?? ""
+        monthlyBalance = (try? c.decodeIfPresent(Double.self, forKey: .monthlyBalance)) ?? 0
+        items = (try? c.decodeIfPresent([ClassFundItem].self, forKey: .items)) ?? []
+    }
+}
+
+struct ClassFundItem: Decodable, Identifiable, Hashable, Sendable {
+    var id: String { "\(date)|\(description)|\(amount)" }
+    let description: String
+    let date: String
+    let amount: Double
+
+    var parsedDate: Date? { BakiDate.parse(date) }
+
+    enum CodingKeys: String, CodingKey {
+        case description = "Description"
+        case date = "Date"
+        case amount = "Amount"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        description = ((try? c.decodeIfPresent(String.self, forKey: .description)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        date = (try? c.decodeIfPresent(String.self, forKey: .date)) ?? ""
+        amount = (try? c.decodeIfPresent(Double.self, forKey: .amount)) ?? 0
+    }
+}
+
+struct ClassFundPaymentInfo: Decodable, Sendable {
+    let instructions: String?
+    let bankAccount: String?
+    let variableSymbol: String?
+    let specificSymbol: String?
+    let amount: Double?
+    let message: String?
+
+    enum CodingKeys: String, CodingKey {
+        case instructions = "Instructions"
+        case bankAccount = "BankAccount"
+        case variableSymbol = "VariableSymbol"
+        case specificSymbol = "SpecificSymbol"
+        case amount = "Amount"
+        case message = "Message"
+    }
+
+    /// Payment symbols come as text or numbers; 0 means none.
+    private static func decodeSymbol(from c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> String? {
+        c.lenientString(forKey: key)?.nonEmptyTrimmed.flatMap { $0 == "0" ? nil : $0 }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        instructions = try? c.decodeIfPresent(String.self, forKey: .instructions)
+        bankAccount = try? c.decodeIfPresent(String.self, forKey: .bankAccount)
+        variableSymbol = Self.decodeSymbol(from: c, forKey: .variableSymbol)
+        specificSymbol = Self.decodeSymbol(from: c, forKey: .specificSymbol)
+        amount = try? c.decodeIfPresent(Double.self, forKey: .amount)
+        message = try? c.decodeIfPresent(String.self, forKey: .message)
+    }
+}
+
+// MARK: - GDPR
+
+struct GdprCommissionersResponse: Decodable, Sendable {
+    let commissioners: [GdprCommissioner]
+
+    enum CodingKeys: String, CodingKey {
+        case commissioners = "Commissioners"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        commissioners = (try? c.decodeIfPresent([GdprCommissioner].self, forKey: .commissioners)) ?? []
+    }
+}
+
+struct GdprCommissioner: Decodable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let mobile: String?
+    let phone: String?
+    let email: String?
+    let web: String?
+    let dataBox: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id = "Id"
+        case name = "Name"
+        case mobile = "Mobile"
+        case phone = "Phone"
+        case email = "Email"
+        case web = "Web"
+        case dataBox = "DataBox"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? UUID().uuidString
+        name = ((try? c.decodeIfPresent(String.self, forKey: .name)) ?? "Pověřenec GDPR")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        mobile = try? c.decodeIfPresent(String.self, forKey: .mobile)
+        phone = try? c.decodeIfPresent(String.self, forKey: .phone)
+        email = try? c.decodeIfPresent(String.self, forKey: .email)
+        web = try? c.decodeIfPresent(String.self, forKey: .web)
+        dataBox = try? c.decodeIfPresent(String.self, forKey: .dataBox)
+    }
+}
+
+// MARK: - Web Modules
+
+struct WebModulesResponse: Decodable, Sendable {
+    let webModules: [WebModuleItem]
+    let dashboard: WebModuleItem?
+
+    enum CodingKeys: String, CodingKey {
+        case webModules = "WebModules"
+        case dashboard = "Dashboard"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        webModules = (try? c.decodeIfPresent([WebModuleItem].self, forKey: .webModules)) ?? []
+        dashboard = try? c.decodeIfPresent(WebModuleItem.self, forKey: .dashboard)
+    }
+}
+
+struct WebModuleItem: Decodable, Identifiable, Hashable, Sendable {
+    var id: String { "\(url ?? "")|\(name ?? "")|\(iconId ?? "")" }
+    let iconId: String?
+    let name: String?
+    let url: String?
+    let subMenu: [WebModuleItem]?
+
+    var displayName: String {
+        name?.nonEmptyTrimmed ?? "Webový modul"
+    }
+
+    var systemImage: String {
+        let key = (iconId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch key {
+        case let k where k.contains("dokument"): return "doc.text"
+        case let k where k.contains("vyukov") || k.contains("zdroj") || k.contains("teaching"): return "books.vertical"
+        case let k where k.contains("anket") || k.contains("dotaz"): return "checklist"
+        case let k where k.contains("potvrz") || k.contains("cert"): return "doc.badge.gearshape"
+        case let k where k.contains("platb") || k.contains("fond"): return "creditcard"
+        case let k where k.contains("gdpr"): return "hand.raised"
+        default: return "safari"
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case iconId = "IconId"
+        case name = "Name"
+        case url = "Url"
+        case subMenu = "SubMenu"
+    }
+}
+
+// MARK: - Campaign / Infochannel
+
+struct CampaignResponse: Decodable, Sendable {
+    let banners: [CampaignBanner]
+
+    enum CodingKeys: String, CodingKey {
+        case banners
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        banners = (try? c.decodeIfPresent([CampaignBanner].self, forKey: .banners)) ?? []
+    }
+}
+
+struct CampaignBanner: Decodable, Identifiable, Hashable, Sendable {
+    var id: Int { messageId }
+    let messageId: Int
+    let imageUrl: String?
+    let linkUrl: String?
+    let priority: Int
+
+    enum CodingKeys: String, CodingKey {
+        case messageId
+        case imageUrl
+        case linkUrl
+        case priority
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        messageId = (try? c.decodeIfPresent(Int.self, forKey: .messageId)) ?? 0
+        imageUrl = try? c.decodeIfPresent(String.self, forKey: .imageUrl)
+        linkUrl = try? c.decodeIfPresent(String.self, forKey: .linkUrl)
+        priority = (try? c.decodeIfPresent(Int.self, forKey: .priority)) ?? 0
+    }
+}
+
+// MARK: - Komens Concepts
+
+struct KomensConceptsResponse: Decodable, Sendable {
+    let messages: [KomensConcept]
+
+    enum CodingKeys: String, CodingKey {
+        case messages = "Messages"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        messages = (try? c.decodeIfPresent([KomensConcept].self, forKey: .messages)) ?? []
+    }
+}
+
+struct KomensConcept: Decodable, Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String?
+    let text: String?
+    let messageType: String?
+    let inserted: String?
+    let modified: String?
+    let attachmentsCount: Int
+    let recipientsCount: Int
+
+    var plainText: String {
+        cleanHTML(text ?? "")
+    }
+
+    var effectiveDateString: String? {
+        modified ?? inserted
+    }
+
+    var parsedDate: Date? {
+        BakiDate.parse(effectiveDateString)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id = "Id"
+        case title = "Title"
+        case text = "Text"
+        case messageType = "MessageType"
+        case inserted = "Inserted"
+        case modified = "Modified"
+        case attachmentsCount = "AttachmentsCount"
+        case recipientsCount = "RecipientsCount"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.lenientString(forKey: .id) ?? UUID().uuidString
+        title = try? c.decodeIfPresent(String.self, forKey: .title)
+        text = try? c.decodeIfPresent(String.self, forKey: .text)
+        messageType = try? c.decodeIfPresent(String.self, forKey: .messageType)
+        inserted = try? c.decodeIfPresent(String.self, forKey: .inserted)
+        modified = try? c.decodeIfPresent(String.self, forKey: .modified)
+        attachmentsCount = (try? c.decodeIfPresent(Int.self, forKey: .attachmentsCount)) ?? 0
+        recipientsCount = (try? c.decodeIfPresent(Int.self, forKey: .recipientsCount)) ?? 0
     }
 }

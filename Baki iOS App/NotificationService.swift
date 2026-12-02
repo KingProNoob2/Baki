@@ -21,6 +21,9 @@ enum NotificationPreferenceKey {
     static let didRequestInitialPermission = "notifications.didRequestInitialPermission"
 }
 
+/// Checks Bakaláři for new marks, messages, noticeboard posts and timetable changes (in the background
+/// and while the app is open) and posts local notifications for them. A snapshot of everything already
+/// seen, kept in UserDefaults, prevents duplicate alerts.
 @Observable
 @MainActor
 final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
@@ -189,7 +192,8 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         scheduleBackgroundRefresh()
 
         let workTask = Task { @MainActor in
-            await self.checkForUpdates(notify: true, isBackground: true)
+            await self.refreshAuthorizationStatus()
+            return await self.checkForUpdates(notify: true, isBackground: true)
         }
 
         task.expirationHandler = {
@@ -213,12 +217,14 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.refreshTaskIdentifier)
     }
 
-    func updateBadgeCount(_ count: Int) {
-        UNUserNotificationCenter.current().setBadgeCount(max(0, count))
+    private func updateBadgeCount(_ count: Int) async {
+        try? await UNUserNotificationCenter.current().setBadgeCount(max(0, count))
     }
 
-    private func updateBadgeCountAsync(_ count: Int) async {
-        try? await UNUserNotificationCenter.current().setBadgeCount(max(0, count))
+    /// True while a check started in `generation` is still wanted: not cancelled, and the user hasn't
+    /// signed out or in again meanwhile.
+    private func isCurrent(_ generation: Int) -> Bool {
+        !Task.isCancelled && BakiClient.shared.sessionGeneration == generation && CredentialStorage.hasValidSession
     }
 
     // MARK: - Foreground Recording (prevents duplicate alerts for items already viewed in-app)
@@ -226,9 +232,7 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     func recordMarks(_ response: MarksResponse) {
         var snapshot = loadSnapshot()
         let ids = response.subjects.flatMap { $0.marks.map(\.id) }
-        var set = snapshot.seenMarkIds ?? []
-        set.formUnion(ids)
-        snapshot.seenMarkIds = set
+        snapshot.seenMarkIds = (snapshot.seenMarkIds ?? []).union(ids)
         saveSnapshot(snapshot)
     }
 
@@ -237,54 +241,52 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         let ids = messages.map(\.id)
         switch type {
         case .received:
-            var set = snapshot.seenKomensIds ?? []
-            set.formUnion(ids)
-            snapshot.seenKomensIds = set
-            updateBadgeCount(messages.filter(\.isUnread).count)
+            snapshot.seenKomensIds = (snapshot.seenKomensIds ?? []).union(ids)
+            let unreadCount = messages.filter(\.isUnread).count
+            Task { await updateBadgeCount(unreadCount) }
         case .noticeboard:
-            var set = snapshot.seenNoticeboardIds ?? []
-            set.formUnion(ids)
-            snapshot.seenNoticeboardIds = set
+            snapshot.seenNoticeboardIds = (snapshot.seenNoticeboardIds ?? []).union(ids)
+        default:
+            return
         }
         saveSnapshot(snapshot)
     }
 
     func recordTimetable(_ response: TimetableResponse) {
         var snapshot = loadSnapshot()
-        let todayKey = Self.dayKey(for: Date())
-        let yesterdayKey = Self.dayKey(for: Calendar.current.date(byAdding: .day, value: -1, to: Date()) ?? Date())
-
-        var days = snapshot.timetableDays ?? [:]
-        var changeKeys = snapshot.notifiedChangeKeys
-
-        for day in response.days {
-            guard let key = Self.normalizedDayKey(day.date), key >= todayKey else { continue }
-            let daySnap = Self.makeDaySnapshot(day: day, in: response)
-            days[key] = daySnap
-            for atom in daySnap.atoms where atom.hasChange {
-                changeKeys.insert(Self.changeKey(dayKey: key, atom: atom))
-            }
-        }
-
-        snapshot.timetableDays = Self.prunedDays(days, minDayKey: yesterdayKey)
-        snapshot.notifiedChangeKeys = Self.prunedChangeKeys(changeKeys, minDayKey: yesterdayKey)
+        Self.absorb(Self.upcomingDays(in: [response]), into: &snapshot)
         saveSnapshot(snapshot)
     }
 
     // MARK: - Baseline Seeding & Update Checking
 
-    private enum Category {
+    private enum Category: CaseIterable {
         case marks, komens, noticeboard, timetable
+    }
+
+    private func isEnabled(_ category: Category) -> Bool {
+        switch category {
+        case .marks: return marksEnabled
+        case .komens: return komensEnabled
+        case .noticeboard: return noticeboardEnabled
+        case .timetable: return timetableEnabled
+        }
+    }
+
+    /// Whether the snapshot already knows what this category looked like, so new items can be told apart.
+    private static func hasBaseline(for category: Category, in snapshot: NotificationSnapshot) -> Bool {
+        switch category {
+        case .marks: return snapshot.seenMarkIds != nil
+        case .komens: return snapshot.seenKomensIds != nil
+        case .noticeboard: return snapshot.seenNoticeboardIds != nil
+        case .timetable: return snapshot.timetableDays != nil
+        }
     }
 
     private func didUpdatePreference(_ enabled: Bool, key: String, category: Category) {
         UserDefaults.standard.set(enabled, forKey: key)
         scheduleBackgroundRefresh()
-        if anyCategoryEnabled {
-            startForegroundPolling()
-        } else {
-            stopForegroundPolling()
-        }
+        startForegroundPolling()
         if enabled {
             Task { await seedCategoryIfNeeded(category) }
         } else {
@@ -310,71 +312,80 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     func seedBaselineIfNeeded() async {
         guard CredentialStorage.hasValidSession else { return }
         let snapshot = loadSnapshot()
-
-        let needMarks = marksEnabled && snapshot.seenMarkIds == nil
-        let needKomens = komensEnabled && snapshot.seenKomensIds == nil
-        let needNoticeboard = noticeboardEnabled && snapshot.seenNoticeboardIds == nil
-        let needTimetable = timetableEnabled && snapshot.timetableDays == nil
-
-        guard needMarks || needKomens || needNoticeboard || needTimetable else { return }
+        guard Category.allCases.contains(where: { isEnabled($0) && !Self.hasBaseline(for: $0, in: snapshot) }) else { return }
         _ = await checkForUpdates(notify: false)
     }
 
     private func seedCategoryIfNeeded(_ category: Category) async {
-        guard CredentialStorage.hasValidSession else { return }
+        guard CredentialStorage.hasValidSession, !Self.hasBaseline(for: category, in: loadSnapshot()) else { return }
         let generation = BakiClient.shared.sessionGeneration
-        let snapshot = loadSnapshot()
-
-        switch category {
-        case .marks:
-            guard snapshot.seenMarkIds == nil else { return }
-            if let response = try? await BakiClient.shared.fetchMarks(recordSnapshot: false, fallbackToCache: false),
-               !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession {
-                recordMarks(response)
-            }
-        case .komens:
-            guard snapshot.seenKomensIds == nil else { return }
-            if let messages = try? await BakiClient.shared.fetchMessages(type: .received, recordSnapshot: false, fallbackToCache: false),
-               !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession {
-                recordMessages(messages, type: .received)
-            }
-        case .noticeboard:
-            guard snapshot.seenNoticeboardIds == nil else { return }
-            if let messages = try? await BakiClient.shared.fetchMessages(type: .noticeboard, recordSnapshot: false, fallbackToCache: false),
-               !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession {
-                recordMessages(messages, type: .noticeboard)
-            }
-        case .timetable:
-            guard snapshot.timetableDays == nil else { return }
-            let isWeekend = Calendar.current.isDateInWeekend(Date())
-            if let week1 = try? await BakiClient.shared.fetchTimetable(date: Date(), updatesCache: !isWeekend, recordSnapshot: false, fallbackToCache: false),
-               !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession {
-                recordTimetable(week1)
-            }
-            guard !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession else { return }
-            if let nextWeekDate = Calendar.current.date(byAdding: .day, value: 7, to: Date()),
-               let week2 = try? await BakiClient.shared.fetchTimetable(date: nextWeekDate, updatesCache: isWeekend, recordSnapshot: false, fallbackToCache: false),
-               !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession {
-                recordTimetable(week2)
+        for fetch in fetches(for: category, timeout: nil, updatesWidget: true) {
+            let outcome = await fetch()
+            guard isCurrent(generation) else { return }
+            switch outcome {
+            case .marks(let response?): recordMarks(response)
+            case .komens(let messages?): recordMessages(messages, type: .received)
+            case .noticeboard(let messages?): recordMessages(messages, type: .noticeboard)
+            case .timetableWeek(let response?): recordTimetable(response)
+            default: break
             }
         }
     }
 
-    /// Background refreshes are scheduled by iOS and can be spaced apart, so also check whenever
-    /// the app comes to the foreground if the last check is older than a minute.
+    /// Refreshes the notification permission state, then checks for updates if the last check is
+    /// older than a minute. Background refreshes are scheduled by iOS and can be spaced far apart,
+    /// so this runs whenever the app comes to the foreground.
     func checkOnForegroundIfStale() async {
+        await refreshAuthorizationStatus()
         guard anyCategoryEnabled, isAuthorized, !PushService.shared.isConnected else { return }
         if let lastCheckDate, Date().timeIntervalSince(lastCheckDate) < 60 { return }
         await checkForUpdates(notify: true)
     }
 
+    /// One finished fetch of a check; nil means it failed.
     private enum FetchOutcome: Sendable {
         case marks(MarksResponse?)
         case komens([KomensMessage]?)
         case noticeboard([KomensMessage]?)
-        case week1(TimetableResponse?)
-        case week2(TimetableResponse?)
+        case timetableWeek(TimetableResponse?)
         case deadline
+    }
+
+    private typealias Fetch = @Sendable @MainActor () async -> FetchOutcome
+
+    /// The downloads behind one category. They bypass the cache (a failure must not look like "nothing
+    /// new") and don't mark anything as seen. The timetable covers this week and next; `updatesWidget`
+    /// lets the week the widget shows (next week from Saturday on) refresh its copy.
+    private func fetches(for category: Category, timeout: TimeInterval?, updatesWidget: Bool) -> [Fetch] {
+        switch category {
+        case .marks:
+            return [{ .marks(try? await BakiClient.shared.fetchMarks(timeout: timeout, forBackgroundCheck: true)) }]
+        case .komens:
+            return [{
+                .komens(try? await BakiClient.shared.fetchMessages(type: .received, timeout: timeout, forBackgroundCheck: true))
+            }]
+        case .noticeboard:
+            return [{
+                .noticeboard(try? await BakiClient.shared.fetchMessages(type: .noticeboard, timeout: timeout, forBackgroundCheck: true))
+            }]
+        case .timetable:
+            let now = Date()
+            let isWeekend = Calendar.current.isDateInWeekend(now)
+            var weeks: [(date: Date, isWidgetWeek: Bool)] = [(now, !isWeekend)]
+            if let nextWeek = Calendar.current.date(byAdding: .day, value: 7, to: now) {
+                weeks.append((nextWeek, isWeekend))
+            }
+            return weeks.map { week -> Fetch in
+                {
+                    .timetableWeek(try? await BakiClient.shared.fetchTimetable(
+                        date: week.date,
+                        updatesCache: updatesWidget && week.isWidgetWeek,
+                        timeout: timeout,
+                        forBackgroundCheck: true
+                    ))
+                }
+            }
+        }
     }
 
     private struct PendingNotification {
@@ -382,96 +393,41 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         let title: String
         var subtitle: String? = nil
         let body: String
-        let threadIdentifier: String
         let route: NotificationRoute
     }
 
+    /// Fetches every enabled category, diffs it against the snapshot and posts notifications for what's
+    /// new (when `notify` is set and allowed). Returns whether anything was fetched.
     @discardableResult
     func checkForUpdates(notify: Bool, isBackground: Bool = false) async -> Bool {
-        guard !isChecking else { return false }
-        guard CredentialStorage.hasValidSession else { return false }
+        guard !isChecking, CredentialStorage.hasValidSession else { return false }
 
         let generation = BakiClient.shared.sessionGeneration
         isChecking = true
         defer { isChecking = false }
 
-        await refreshAuthorizationStatus()
-        guard !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession else {
-            return false
-        }
+        let categories = Category.allCases.filter(isEnabled)
+        guard !categories.isEmpty else { return true }
         let canDeliverAlerts = notify && isAuthorized
-
-        let checkMarks = marksEnabled
-        let checkKomens = komensEnabled
-        let checkNoticeboard = noticeboardEnabled
-        let checkTimetable = timetableEnabled
-
-        guard checkMarks || checkKomens || checkNoticeboard || checkTimetable else {
-            return true
-        }
 
         // Refresh the bearer token once up front if it is expired/expiring so parallel
         // fetches don't all hit 401 and double round-trip latency in the background.
         await BakiClient.shared.ensureFreshSession()
 
-        let requestTimeout: TimeInterval? = isBackground ? 8 : nil
-        let nextWeekDate = Calendar.current.date(byAdding: .day, value: 7, to: Date())
+        let timeout: TimeInterval? = isBackground ? 8 : nil
+        let allFetches = categories.flatMap { fetches(for: $0, timeout: timeout, updatesWidget: !isBackground) }
 
         var marks: MarksResponse?
         var komens: [KomensMessage]?
         var noticeboard: [KomensMessage]?
-        var week1: TimetableResponse?
-        var week2: TimetableResponse?
+        var timetableWeeks: [TimetableResponse] = []
 
         // In background refreshes, enforce a soft deadline well under iOS's ~30s cutoff so
         // completed categories are still saved & notified and we avoid DAS expiration penalties.
         await withTaskGroup(of: FetchOutcome.self) { group in
-            var remaining = 0
-
-            if checkMarks {
-                remaining += 1
-                group.addTask {
-                    .marks(try? await BakiClient.shared.fetchMarks(recordSnapshot: false, timeout: requestTimeout, fallbackToCache: false))
-                }
+            for fetch in allFetches {
+                group.addTask(operation: fetch)
             }
-            if checkKomens {
-                remaining += 1
-                group.addTask {
-                    .komens(try? await BakiClient.shared.fetchMessages(type: .received, recordSnapshot: false, timeout: requestTimeout, fallbackToCache: false))
-                }
-            }
-            if checkNoticeboard {
-                remaining += 1
-                group.addTask {
-                    .noticeboard(try? await BakiClient.shared.fetchMessages(type: .noticeboard, recordSnapshot: false, timeout: requestTimeout, fallbackToCache: false))
-                }
-            }
-            if checkTimetable {
-                let isWeekend = Calendar.current.isDateInWeekend(Date())
-                remaining += 1
-                group.addTask {
-                    .week1(try? await BakiClient.shared.fetchTimetable(
-                        date: Date(),
-                        updatesCache: !isBackground && !isWeekend,
-                        recordSnapshot: false,
-                        timeout: requestTimeout,
-                        fallbackToCache: false
-                    ))
-                }
-                if let nextWeekDate {
-                    remaining += 1
-                    group.addTask {
-                        .week2(try? await BakiClient.shared.fetchTimetable(
-                            date: nextWeekDate,
-                            updatesCache: !isBackground && isWeekend,
-                            recordSnapshot: false,
-                            timeout: requestTimeout,
-                            fallbackToCache: false
-                        ))
-                    }
-                }
-            }
-
             if isBackground {
                 group.addTask {
                     try? await Task.sleep(for: .seconds(18))
@@ -479,83 +435,55 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
                 }
             }
 
+            var remaining = allFetches.count
             while remaining > 0, let outcome = await group.next() {
+                remaining -= 1
                 switch outcome {
-                case .marks(let r):
-                    marks = r
-                    remaining -= 1
-                case .komens(let m):
-                    komens = m
-                    remaining -= 1
-                case .noticeboard(let m):
-                    noticeboard = m
-                    remaining -= 1
-                case .week1(let t):
-                    week1 = t
-                    remaining -= 1
-                case .week2(let t):
-                    week2 = t
-                    remaining -= 1
-                case .deadline:
-                    group.cancelAll()
-                    remaining = 0
+                case .marks(let response): marks = response
+                case .komens(let messages): komens = messages
+                case .noticeboard(let messages): noticeboard = messages
+                case .timetableWeek(let response):
+                    if let response { timetableWeeks.append(response) }
+                case .deadline: remaining = 0
                 }
             }
-
             group.cancelAll()
         }
 
-        guard !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession else {
-            return false
-        }
+        guard isCurrent(generation) else { return false }
 
         var snapshot = loadSnapshot()
-        var anyFetchSucceeded = false
         var pending: [PendingNotification] = []
-        var unreadKomensCount: Int?
-
         if let marks {
-            anyFetchSucceeded = true
             pending += processMarks(marks, snapshot: &snapshot, notify: canDeliverAlerts)
         }
-
         if let komens {
-            anyFetchSucceeded = true
-            unreadKomensCount = komens.filter(\.isUnread).count
             pending += processKomens(komens, snapshot: &snapshot, notify: canDeliverAlerts)
         }
-
         if let noticeboard {
-            anyFetchSucceeded = true
             pending += processNoticeboard(noticeboard, snapshot: &snapshot, notify: canDeliverAlerts)
         }
-
-        let timetableResponses = [week1, week2].compactMap { $0 }
-        if !timetableResponses.isEmpty {
-            anyFetchSucceeded = true
-            pending += processTimetable(timetableResponses, snapshot: &snapshot, notify: canDeliverAlerts)
+        if !timetableWeeks.isEmpty {
+            pending += processTimetable(timetableWeeks, snapshot: &snapshot, notify: canDeliverAlerts)
         }
-
         saveSnapshot(snapshot)
+
+        let anyFetchSucceeded = marks != nil || komens != nil || noticeboard != nil || !timetableWeeks.isEmpty
         if anyFetchSucceeded {
             let now = Date()
             lastCheckDate = now
             UserDefaults.standard.set(now.timeIntervalSince1970, forKey: NotificationPreferenceKey.lastCheckDate)
         }
 
-        if let unreadKomensCount {
-            guard !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession else {
-                return false
-            }
-            await updateBadgeCountAsync(unreadKomensCount)
+        if let komens {
+            guard isCurrent(generation) else { return false }
+            await updateBadgeCount(komens.filter(\.isUnread).count)
         }
 
         // Await every notification handoff to UNUserNotificationCenter before returning so iOS
         // doesn't suspend the background process before the XPC delivery completes.
         for item in pending {
-            guard !Task.isCancelled, BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession else {
-                return false
-            }
+            guard isCurrent(generation) else { return false }
             await postNotification(item)
         }
 
@@ -564,215 +492,143 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
 
     // MARK: - Diff Processors
 
+    /// Adds the items' IDs to the seen set and returns the items that weren't in it. The first time
+    /// (no seen set yet) everything becomes the baseline and nothing counts as new.
+    private static func unseen<Item>(
+        _ items: [Item],
+        id: (Item) -> String,
+        seen seenIds: WritableKeyPath<NotificationSnapshot, Set<String>?>,
+        in snapshot: inout NotificationSnapshot
+    ) -> [Item] {
+        let allIds = Set(items.map(id))
+        guard let existing = snapshot[keyPath: seenIds] else {
+            snapshot[keyPath: seenIds] = allIds
+            return []
+        }
+        snapshot[keyPath: seenIds] = existing.union(allIds)
+        return items.filter { !existing.contains(id($0)) }
+    }
+
+    /// Up to three new items get a notification each; more are summed up in a single one.
+    private static func individualOrBatch<Item>(
+        _ items: [Item],
+        individual: (Item) -> PendingNotification,
+        batch: ([Item]) -> PendingNotification
+    ) -> [PendingNotification] {
+        guard !items.isEmpty else { return [] }
+        return items.count <= 3 ? items.map(individual) : [batch(items)]
+    }
+
+    private static var batchTimestamp: Int { Int(Date().timeIntervalSince1970) }
+
     private func processMarks(_ response: MarksResponse, snapshot: inout NotificationSnapshot, notify: Bool) -> [PendingNotification] {
         let allPairs: [(subject: Subject, mark: Mark)] = response.subjects.flatMap { subjectMarks in
             subjectMarks.marks.map { (subjectMarks.subject, $0) }
         }
-        let allIds = Set(allPairs.map { $0.mark.id })
+        let newPairs = Self.unseen(allPairs, id: { $0.mark.id }, seen: \.seenMarkIds, in: &snapshot)
+        guard notify else { return [] }
 
-        guard let existing = snapshot.seenMarkIds else {
-            snapshot.seenMarkIds = allIds
-            return []
-        }
+        return Self.individualOrBatch(newPairs) { subject, mark in
+            // Subject names are trimmed when decoded.
+            let subjectName = subject.name.isEmpty ? subject.displayName : subject.name
+            let markText = mark.displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title: String = {
+                switch (subjectName.isEmpty, markText.isEmpty) {
+                case (false, false): return "\(subjectName): \(markText)"
+                case (false, true): return subjectName
+                case (true, false): return "Nová známka: \(markText)"
+                case (true, true): return "Nová známka"
+                }
+            }()
 
-        let newPairs = allPairs.filter { !existing.contains($0.mark.id) }
-        snapshot.seenMarkIds = existing.union(allIds)
+            let detail = [mark.caption, mark.theme].firstNonEmpty
+            let weight = mark.weight.flatMap { $0 > 0 ? $0 : nil }
+            let body: String = {
+                switch (detail, weight) {
+                case let (detail?, weight?): return "\(detail) (váha \(weight))"
+                case let (detail?, nil): return detail
+                case let (nil, weight?): return "Váha \(weight)"
+                case (nil, nil): return "Nová známka"
+                }
+            }()
 
-        guard notify, !newPairs.isEmpty else { return [] }
-
-        var notifications: [PendingNotification] = []
-        if newPairs.count <= 3 {
-            for (subject, mark) in newPairs {
-                let subjectName = (subject.name.isEmpty ? subject.displayName : subject.name)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let markText = mark.displayText.trimmingCharacters(in: .whitespacesAndNewlines)
-                let title: String = {
-                    switch (subjectName.isEmpty, markText.isEmpty) {
-                    case (false, false): return "\(subjectName): \(markText)"
-                    case (false, true): return subjectName
-                    case (true, false): return "Nová známka: \(markText)"
-                    case (true, true): return "Nová známka"
-                    }
-                }()
-
-                let detail = [mark.caption, mark.theme]
-                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .first { !$0.isEmpty } ?? ""
-                let weightText = (mark.weight ?? 0) > 0 ? "\(mark.weight ?? 0)" : nil
-                let body: String = {
-                    switch (detail.isEmpty, weightText) {
-                    case (false, let weight?): return "\(detail) (váha \(weight))"
-                    case (false, nil): return detail
-                    case (true, let weight?): return "Váha \(weight)"
-                    case (true, nil): return "Nová známka"
-                    }
-                }()
-
-                notifications.append(PendingNotification(
-                    identifier: "baki.mark.\(mark.id)",
-                    title: title,
-                    body: body,
-                    threadIdentifier: "marks",
-                    route: .marks
-                ))
-            }
-        } else {
-            let previewItems = newPairs.prefix(3).map { pair in
-                "\(pair.subject.displayName): \(pair.mark.displayText)"
-            }
-            let remaining = newPairs.count - previewItems.count
-            var body = previewItems.joined(separator: ", ")
-            if remaining > 0 {
-                body += " (+\(remaining))"
-            }
-            notifications.append(PendingNotification(
-                identifier: "baki.marks.batch.\(Int(Date().timeIntervalSince1970))",
+            return PendingNotification(identifier: "baki.mark.\(mark.id)", title: title, body: body, route: .marks)
+        } batch: { newPairs in
+            let preview = newPairs.prefix(3).map { "\($0.subject.displayName): \($0.mark.displayText)" }
+            return PendingNotification(
+                identifier: "baki.marks.batch.\(Self.batchTimestamp)",
                 title: "Nové známky (\(newPairs.count))",
-                body: body,
-                threadIdentifier: "marks",
+                body: preview.joined(separator: ", ") + " (+\(newPairs.count - preview.count))",
                 route: .marks
-            ))
+            )
         }
-        return notifications
     }
 
     private func processKomens(_ messages: [KomensMessage], snapshot: inout NotificationSnapshot, notify: Bool) -> [PendingNotification] {
-        let allIds = Set(messages.map(\.id))
-        guard let existing = snapshot.seenKomensIds else {
-            snapshot.seenKomensIds = allIds
-            return []
-        }
+        let newMessages = Self.unseen(messages, id: \.id, seen: \.seenKomensIds, in: &snapshot)
+            .filter { $0.read != true }
+        guard notify else { return [] }
 
-        let newMessages = messages.filter { !existing.contains($0.id) && $0.read != true }
-        snapshot.seenKomensIds = existing.union(allIds)
-
-        guard notify, !newMessages.isEmpty else { return [] }
-
-        var notifications: [PendingNotification] = []
-        if newMessages.count <= 3 {
-            for message in newMessages {
-                let sender = [message.sender?.name, message.relevantName]
-                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .first { !$0.isEmpty } ?? ""
-                let title = sender.isEmpty ? "Komens" : sender
-                let subject = message.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let preview = Self.previewText(fromHTML: message.text)
-                let subtitle = (!subject.isEmpty && !preview.isEmpty) ? subject : nil
-                let body = !preview.isEmpty ? preview : (!subject.isEmpty ? subject : "Nová zpráva")
-
-                notifications.append(PendingNotification(
-                    identifier: "baki.komens.\(message.id)",
-                    title: title,
-                    subtitle: subtitle,
-                    body: body,
-                    threadIdentifier: "komens",
-                    route: .komens
-                ))
-            }
-        } else {
-            var seenSenders = Set<String>()
-            var uniqueSenders: [String] = []
-            for message in newMessages {
-                let sender = [message.sender?.name, message.relevantName]
-                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .first { !$0.isEmpty } ?? ""
-                if !sender.isEmpty && seenSenders.insert(sender).inserted {
-                    uniqueSenders.append(sender)
-                    if uniqueSenders.count == 3 { break }
-                }
-            }
-            let body = uniqueSenders.isEmpty
-                ? "Máte nové zprávy v Komens."
-                : uniqueSenders.joined(separator: ", ")
-            notifications.append(PendingNotification(
-                identifier: "baki.komens.batch.\(Int(Date().timeIntervalSince1970))",
-                title: "Nové zprávy (\(newMessages.count))",
-                body: body,
-                threadIdentifier: "komens",
+        return Self.individualOrBatch(newMessages) { message in
+            let subject = message.title?.nonEmptyTrimmed
+            let preview = Self.previewText(fromHTML: message.text).nonEmptyTrimmed
+            return PendingNotification(
+                identifier: "baki.komens.\(message.id)",
+                title: message.senderName ?? "Komens",
+                subtitle: preview != nil ? subject : nil,
+                body: preview ?? subject ?? "Nová zpráva",
                 route: .komens
-            ))
+            )
+        } batch: { newMessages in
+            var seenSenders = Set<String>()
+            let senders = newMessages.compactMap(\.senderName).filter { seenSenders.insert($0).inserted }.prefix(3)
+            return PendingNotification(
+                identifier: "baki.komens.batch.\(Self.batchTimestamp)",
+                title: "Nové zprávy (\(newMessages.count))",
+                body: senders.isEmpty ? "Máte nové zprávy v Komens." : senders.joined(separator: ", "),
+                route: .komens
+            )
         }
-        return notifications
     }
 
     private func processNoticeboard(_ messages: [KomensMessage], snapshot: inout NotificationSnapshot, notify: Bool) -> [PendingNotification] {
-        let allIds = Set(messages.map(\.id))
-        guard let existing = snapshot.seenNoticeboardIds else {
-            snapshot.seenNoticeboardIds = allIds
-            return []
-        }
+        let newMessages = Self.unseen(messages, id: \.id, seen: \.seenNoticeboardIds, in: &snapshot)
+        guard notify else { return [] }
 
-        let newMessages = messages.filter { !existing.contains($0.id) }
-        snapshot.seenNoticeboardIds = existing.union(allIds)
-
-        guard notify, !newMessages.isEmpty else { return [] }
-
-        var notifications: [PendingNotification] = []
-        if newMessages.count <= 3 {
-            for message in newMessages {
-                let sender = [message.sender?.name, message.relevantName]
-                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .first { !$0.isEmpty } ?? ""
-                let subject = message.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let preview = Self.previewText(fromHTML: message.text)
-                let subtitle: String? = {
-                    if !subject.isEmpty && !preview.isEmpty { return subject }
-                    if !sender.isEmpty && (!preview.isEmpty || !subject.isEmpty) { return sender }
-                    return nil
-                }()
-                let body = !preview.isEmpty ? preview
-                    : (!subject.isEmpty ? subject : (!sender.isEmpty ? sender : "Nový příspěvek"))
-
-                notifications.append(PendingNotification(
-                    identifier: "baki.noticeboard.\(message.id)",
-                    title: "Nástěnka",
-                    subtitle: subtitle,
-                    body: body,
-                    threadIdentifier: "noticeboard",
-                    route: .noticeboard
-                ))
-            }
-        } else {
-            notifications.append(PendingNotification(
-                identifier: "baki.noticeboard.batch.\(Int(Date().timeIntervalSince1970))",
+        return Self.individualOrBatch(newMessages) { message in
+            let sender = message.senderName
+            let subject = message.title?.nonEmptyTrimmed
+            let preview = Self.previewText(fromHTML: message.text).nonEmptyTrimmed
+            // The most specific text is the body; the next one up, if any, the subtitle.
+            let subtitle: String? = preview != nil ? (subject ?? sender) : (subject != nil ? sender : nil)
+            return PendingNotification(
+                identifier: "baki.noticeboard.\(message.id)",
+                title: "Nástěnka",
+                subtitle: subtitle,
+                body: preview ?? subject ?? sender ?? "Nový příspěvek",
+                route: .noticeboard
+            )
+        } batch: { newMessages in
+            PendingNotification(
+                identifier: "baki.noticeboard.batch.\(Self.batchTimestamp)",
                 title: "Nástěnka (\(newMessages.count))",
                 body: "Přibyly nové příspěvky.",
-                threadIdentifier: "noticeboard",
                 route: .noticeboard
-            ))
+            )
         }
-        return notifications
     }
 
     private func processTimetable(_ responses: [TimetableResponse], snapshot: inout NotificationSnapshot, notify: Bool) -> [PendingNotification] {
-        let todayKey = Self.dayKey(for: Date())
-        let yesterdayKey = Self.dayKey(for: Calendar.current.date(byAdding: .day, value: -1, to: Date()) ?? Date())
-
-        var latestDays: [String: TimetableDaySnapshot] = [:]
-        for response in responses {
-            for day in response.days {
-                guard let key = Self.normalizedDayKey(day.date), key >= todayKey else { continue }
-                latestDays[key] = Self.makeDaySnapshot(day: day, in: response)
-            }
-        }
+        let latestDays = Self.upcomingDays(in: responses)
 
         guard let previousDays = snapshot.timetableDays else {
-            var initialDays: [String: TimetableDaySnapshot] = [:]
-            var changeKeys = snapshot.notifiedChangeKeys
-            for (key, daySnap) in latestDays {
-                initialDays[key] = daySnap
-                for atom in daySnap.atoms where atom.hasChange {
-                    changeKeys.insert(Self.changeKey(dayKey: key, atom: atom))
-                }
-            }
-            snapshot.timetableDays = Self.prunedDays(initialDays, minDayKey: yesterdayKey)
-            snapshot.notifiedChangeKeys = Self.prunedChangeKeys(changeKeys, minDayKey: yesterdayKey)
+            Self.absorb(latestDays, into: &snapshot)
             return []
         }
 
         var mergedDays = previousDays
         var changeKeys = snapshot.notifiedChangeKeys
-        var changedNotifications: [(dayKey: String, summary: String)] = []
+        var changedDays: [(dayKey: String, summary: String)] = []
 
         for key in latestDays.keys.sorted() {
             guard let newDay = latestDays[key] else { continue }
@@ -782,8 +638,7 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
                     for atom in newDay.atoms where atom.hasChange {
                         changeKeys.insert(Self.changeKey(dayKey: key, atom: atom))
                     }
-                    let summary = Self.describeTimetableDiff(old: oldDay, new: newDay)
-                    changedNotifications.append((key, summary))
+                    changedDays.append((key, Self.describeTimetableDiff(old: oldDay, new: newDay)))
                 }
             } else {
                 // Day newly entered the 2-week window: only notify if it already carries an unseen Change.
@@ -794,48 +649,36 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
                     changeKeys.insert(Self.changeKey(dayKey: key, atom: atom))
                 }
                 if !unseenChangedAtoms.isEmpty {
-                    let summary = Self.describeChangedAtoms(unseenChangedAtoms)
-                    changedNotifications.append((key, summary))
+                    changedDays.append((key, Self.describeChangedAtoms(unseenChangedAtoms)))
                 }
             }
 
             mergedDays[key] = newDay
         }
 
-        snapshot.timetableDays = Self.prunedDays(mergedDays, minDayKey: yesterdayKey)
-        snapshot.notifiedChangeKeys = Self.prunedChangeKeys(changeKeys, minDayKey: yesterdayKey)
+        let oldestKeptDay = Self.oldestKeptDayKey
+        snapshot.timetableDays = Self.prunedDays(mergedDays, minDayKey: oldestKeptDay)
+        snapshot.notifiedChangeKeys = Self.prunedChangeKeys(changeKeys, minDayKey: oldestKeptDay)
 
-        guard notify, !changedNotifications.isEmpty else { return [] }
+        guard notify else { return [] }
 
-        var notifications: [PendingNotification] = []
-        if changedNotifications.count <= 3 {
-            for item in changedNotifications {
-                let dateLabel = Self.formattedDayLabel(forDayKey: item.dayKey)
-                notifications.append(PendingNotification(
-                    identifier: "baki.timetable.\(item.dayKey).\(Int(Date().timeIntervalSince1970))",
-                    title: "Změna rozvrhu",
-                    subtitle: dateLabel,
-                    body: item.summary,
-                    threadIdentifier: "timetable",
-                    route: .timetable
-                ))
-            }
-        } else {
-            let labels = changedNotifications.prefix(3).map { Self.formattedDayLabel(forDayKey: $0.dayKey) }
-            let remaining = changedNotifications.count - labels.count
-            var body = labels.joined(separator: ", ")
-            if remaining > 0 {
-                body += " (+\(remaining))"
-            }
-            notifications.append(PendingNotification(
-                identifier: "baki.timetable.batch.\(Int(Date().timeIntervalSince1970))",
-                title: "Změny rozvrhu",
-                body: body,
-                threadIdentifier: "timetable",
+        return Self.individualOrBatch(changedDays) { day in
+            PendingNotification(
+                identifier: "baki.timetable.\(day.dayKey).\(Self.batchTimestamp)",
+                title: "Změna rozvrhu",
+                subtitle: Self.formattedDayLabel(forDayKey: day.dayKey),
+                body: day.summary,
                 route: .timetable
-            ))
+            )
+        } batch: { changedDays in
+            let labels = changedDays.prefix(3).map { Self.formattedDayLabel(forDayKey: $0.dayKey) }
+            return PendingNotification(
+                identifier: "baki.timetable.batch.\(Self.batchTimestamp)",
+                title: "Změny rozvrhu",
+                body: labels.joined(separator: ", ") + " (+\(changedDays.count - labels.count))",
+                route: .timetable
+            )
         }
-        return notifications
     }
 
     // MARK: - UNUserNotificationCenter Posting & Delegate
@@ -848,7 +691,7 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         }
         content.body = item.body
         content.sound = .default
-        content.threadIdentifier = item.threadIdentifier
+        content.threadIdentifier = item.route.rawValue
         content.userInfo = ["route": item.route.rawValue]
         content.interruptionLevel = .active
 
@@ -912,25 +755,43 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         return String(cleaned[..<idx]) + "…"
     }
 
-    private static func dayKey(for date: Date) -> String {
-        BakiDate.dayFormatter.string(from: date)
-    }
-
-    private static func normalizedDayKey(_ raw: String) -> String? {
-        if let prefix = raw.split(separator: "T").first, prefix.count == 10 {
-            return String(prefix)
-        }
-        if let parsed = BakiDate.parse(raw) {
-            return BakiDate.dayFormatter.string(from: parsed)
-        }
-        return nil
-    }
-
     private static func formattedDayLabel(forDayKey key: String) -> String {
         guard let date = BakiDate.dayFormatter.date(from: key) else { return key }
         if Calendar.current.isDateInToday(date) { return "Dnes" }
         if Calendar.current.isDateInTomorrow(date) { return "Zítra" }
         return shortCzechDateFormatter.string(from: date).capitalized
+    }
+
+    /// Snapshots are kept from yesterday on.
+    private static var oldestKeptDayKey: String {
+        BakiDate.string(from: Calendar.current.date(byAdding: .day, value: -1, to: Date()) ?? Date())
+    }
+
+    /// Today's and later days of the responses, keyed by `yyyy-MM-dd`.
+    private static func upcomingDays(in responses: [TimetableResponse]) -> [String: TimetableDaySnapshot] {
+        let todayKey = BakiDate.string(from: Date())
+        var days: [String: TimetableDaySnapshot] = [:]
+        for response in responses {
+            for day in response.days {
+                guard let key = BakiDate.dayString(of: day.date), key >= todayKey else { continue }
+                days[key] = makeDaySnapshot(day: day, in: response)
+            }
+        }
+        return days
+    }
+
+    /// Stores the days in the snapshot and marks their changes as already notified.
+    private static func absorb(_ days: [String: TimetableDaySnapshot], into snapshot: inout NotificationSnapshot) {
+        var storedDays = snapshot.timetableDays ?? [:]
+        var changeKeys = snapshot.notifiedChangeKeys
+        for (key, day) in days {
+            storedDays[key] = day
+            for atom in day.atoms where atom.hasChange {
+                changeKeys.insert(changeKey(dayKey: key, atom: atom))
+            }
+        }
+        snapshot.timetableDays = prunedDays(storedDays, minDayKey: oldestKeptDayKey)
+        snapshot.notifiedChangeKeys = prunedChangeKeys(changeKeys, minDayKey: oldestKeptDayKey)
     }
 
     private static func makeDaySnapshot(day: Day, in response: TimetableResponse) -> TimetableDaySnapshot {
@@ -975,23 +836,27 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    private static func describeChangedAtoms(_ atoms: [TimetableAtomSnapshot]) -> String {
-        let lines = atoms.prefix(3).map { atom -> String in
-            let prefix = atom.hourCaption.isEmpty ? "" : "\(atom.hourCaption). hod. "
-            let desc = [!atom.changeDescription.isEmpty ? atom.changeDescription : nil,
-                        !atom.changeTypeName.isEmpty ? atom.changeTypeName : nil,
-                        !atom.changeType.isEmpty ? atom.changeType : nil]
-                .compactMap { $0 }
-                .first
-                .map(Change.localizeCzech) ?? ""
-            let detail = [atom.subjectName, desc].filter { !$0.isEmpty }.joined(separator: " – ")
-            return "\(prefix)\(detail.isEmpty ? "Změna" : detail)"
-        }
-        var result = lines.joined(separator: "\n")
-        if atoms.count > 3 {
-            result += "\n+\(atoms.count - 3) další"
+    /// One line per item for the first three, then how many more there are.
+    private static func summary<Item>(_ items: [Item], line: (Item) -> String) -> String {
+        var result = items.prefix(3).map(line).joined(separator: "\n")
+        if items.count > 3 {
+            result += "\n+\(items.count - 3) další"
         }
         return result
+    }
+
+    private static func hourPrefix(_ atom: TimetableAtomSnapshot) -> String {
+        atom.hourCaption.isEmpty ? "" : "\(atom.hourCaption). hod. "
+    }
+
+    private static func describeChangedAtoms(_ atoms: [TimetableAtomSnapshot]) -> String {
+        summary(atoms) { atom in
+            let desc = [atom.changeDescription, atom.changeTypeName, atom.changeType]
+                .first { !$0.isEmpty }
+                .map(Change.localizeCzech) ?? ""
+            let detail = [atom.subjectName, desc].filter { !$0.isEmpty }.joined(separator: " – ")
+            return hourPrefix(atom) + (detail.isEmpty ? "Změna" : detail)
+        }
     }
 
     private static func describeTimetableDiff(old: TimetableDaySnapshot, new: TimetableDaySnapshot) -> String {
@@ -1005,39 +870,26 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         }
 
         let oldSet = Set(old.atoms)
-        let changedAtoms = new.atoms.filter { !oldSet.contains($0) && $0.hasChange }
+        let addedOrModified = new.atoms.filter { !oldSet.contains($0) }
+        let changedAtoms = addedOrModified.filter(\.hasChange)
         if !changedAtoms.isEmpty {
             return describeChangedAtoms(changedAtoms)
         }
 
-        let addedOrModified = new.atoms.filter { !oldSet.contains($0) }
         if !addedOrModified.isEmpty {
-            let lines = addedOrModified.prefix(3).map { atom -> String in
-                let prefix = atom.hourCaption.isEmpty ? "" : "\(atom.hourCaption). hod. "
+            return summary(addedOrModified) { atom in
                 let subject = atom.subjectName.isEmpty ? "Hodina" : atom.subjectName
                 let room = atom.roomName.isEmpty ? "" : " (\(atom.roomName))"
-                return "\(prefix)\(subject)\(room)"
+                return hourPrefix(atom) + subject + room
             }
-            var result = lines.joined(separator: "\n")
-            if addedOrModified.count > 3 {
-                result += "\n+\(addedOrModified.count - 3) další"
-            }
-            return result
         }
 
         let newSet = Set(new.atoms)
         let removed = old.atoms.filter { !newSet.contains($0) }
         if !removed.isEmpty {
-            let lines = removed.prefix(3).map { atom -> String in
-                let prefix = atom.hourCaption.isEmpty ? "" : "\(atom.hourCaption). hod. "
-                let detail = atom.subjectName.isEmpty ? "odebráno" : "\(atom.subjectName) – odebráno"
-                return "\(prefix)\(detail)"
+            return summary(removed) { atom in
+                hourPrefix(atom) + (atom.subjectName.isEmpty ? "odebráno" : "\(atom.subjectName) – odebráno")
             }
-            var result = lines.joined(separator: "\n")
-            if removed.count > 3 {
-                result += "\n+\(removed.count - 3) další"
-            }
-            return result
         }
 
         return "Rozvrh byl aktualizován."
@@ -1058,6 +910,7 @@ private struct TimetableDaySnapshot: Codable, Equatable {
     let atoms: [TimetableAtomSnapshot]
 }
 
+/// A lesson as far as change detection goes; captions and names are only for the notification text.
 private struct TimetableAtomSnapshot: Codable, Hashable, Comparable {
     let hourId: Int
     let hourCaption: String

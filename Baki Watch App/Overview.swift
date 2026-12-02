@@ -93,28 +93,17 @@ enum OverviewTile: String, CaseIterable, Identifiable {
     }
 }
 
-struct OverviewMark: Identifiable {
-    var id: String { mark.id }
-    let mark: Mark
-    let subject: Subject
-    let averageText: String?
-    let subjectNote: String?
-}
+private let overviewCardHeight: CGFloat = 82
 
-struct NextLesson: Identifiable {
-    var id: String { "\(day.date)_\(atom.id)_\(hour?.id ?? 0)" }
-    let atom: Atom
-    let day: Day
-    let subject: Subject?
-    let teacher: Teacher?
-    let room: Room?
-    let hour: Hour?
-    let startDate: Date?
-    let endDate: Date?
-
-    func isNow(at now: Date = Date()) -> Bool {
-        guard let startDate, let endDate else { return false }
-        return startDate <= now && now < endDate
+extension View {
+    /// The fixed-height tinted card every Overview tile is drawn in.
+    func overviewCard(tint: Color) -> some View {
+        padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: overviewCardHeight)
+            .background(tint.opacity(0.15))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 }
 
@@ -138,8 +127,69 @@ struct CarouselPageIndicator: View {
     }
 }
 
+/// A page-style TabView that shows a static copy of one page until `isSettled`.
+/// watchOS page TabViews don't land on a non-first selection during their first layout,
+/// so callers keep the pager hidden until it has moved to the wanted page.
+struct SettlingPager<ID: Hashable, Page: View>: View {
+    let ids: [ID]
+    @Binding var selection: ID
+    let isSettled: Bool
+    /// The page shown while not settled; nil shows nothing over the hidden pager.
+    let placeholder: ID?
+    @ViewBuilder let page: (ID) -> Page
+
+    var body: some View {
+        ZStack {
+            TabView(selection: $selection) {
+                ForEach(ids, id: \.self) { id in
+                    page(id).tag(id)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .opacity(isSettled ? 1 : 0)
+
+            if !isSettled, let placeholder {
+                page(placeholder)
+            }
+        }
+    }
+}
+
+/// Horizontally paged Overview cards with a page indicator below.
+struct OverviewCarousel<Item: Identifiable, Card: View>: View {
+    let items: [Item]
+    @ViewBuilder let card: (Item) -> Card
+    @State private var selectedIndex = 0
+
+    var body: some View {
+        VStack(spacing: 4) {
+            TabView(selection: $selectedIndex) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                    card(item).tag(index)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .frame(height: overviewCardHeight)
+            .onChange(of: items.map(\.id)) {
+                selectedIndex = min(selectedIndex, max(0, items.count - 1))
+            }
+
+            CarouselPageIndicator(count: items.count, selectedIndex: selectedIndex)
+        }
+    }
+}
+
+/// Wraps an Overview card in a plain-styled link to its detail screen.
+private func cardLink<Destination: View, Card: View>(
+    @ViewBuilder to destination: () -> Destination,
+    @ViewBuilder card: () -> Card
+) -> some View {
+    NavigationLink(destination: destination, label: card)
+        .buttonStyle(.plain)
+}
+
 struct OverviewMarkCardView: View {
-    let item: OverviewMark
+    let item: SubjectMark
 
     var body: some View {
         HStack {
@@ -150,8 +200,7 @@ struct OverviewMarkCardView: View {
                     .foregroundStyle(.blue)
                     .lineLimit(1)
 
-                let caption = item.mark.caption?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                Text(caption.isEmpty ? "Známka" : caption)
+                Text(item.mark.caption?.nonBlank ?? "Známka")
                     .font(.headline)
                     .bold()
                     .lineLimit(1)
@@ -161,9 +210,7 @@ struct OverviewMarkCardView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                } else if let calc = item.mark.calculatedMarkText?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !calc.isEmpty,
-                          calc != item.mark.displayText {
+                } else if let calc = item.mark.distinctCalculatedText {
                     Text("Vypočteno: \(calc)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -178,71 +225,31 @@ struct OverviewMarkCardView: View {
                 .foregroundStyle(.blue)
                 .padding(.trailing, 2)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: 82)
-        .background(Color.blue.opacity(0.15))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-}
-
-struct MarksCarouselView: View {
-    let marks: [OverviewMark]
-    @State private var selectedIndex: Int = 0
-
-    var body: some View {
-        VStack(spacing: 4) {
-            TabView(selection: $selectedIndex) {
-                ForEach(Array(marks.enumerated()), id: \.element.id) { index, item in
-                    NavigationLink {
-                        MarkDetailView(
-                            mark: item.mark,
-                            subject: item.subject,
-                            averageText: item.averageText,
-                            subjectNote: item.subjectNote
-                        )
-                    } label: {
-                        OverviewMarkCardView(item: item)
-                    }
-                    .buttonStyle(.plain)
-                    .tag(index)
-                }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .frame(height: 82)
-            .onChange(of: marks.map(\.id)) {
-                selectedIndex = 0
-            }
-
-            CarouselPageIndicator(count: marks.count, selectedIndex: selectedIndex)
-        }
+        .overviewCard(tint: .blue)
     }
 }
 
 struct OverviewTimetableCardView: View {
-    let lesson: NextLesson
+    let lesson: Lesson
 
     private func statusInfo(at now: Date) -> (text: String, color: Color) {
         if lesson.atom.isCancelled {
             return ("Odpadá", .secondary)
         }
-        if lesson.isNow(at: now) {
+        switch lesson.status(at: now) {
+        case .ongoing:
             return ("Probíhá", .green)
-        }
-        if let end = lesson.endDate, end <= now {
+        case .finished:
             return ("Proběhla", .secondary)
-        }
-        if let start = lesson.startDate {
-            if Calendar.current.isDateInToday(start) {
+        case .upcoming:
+            if Calendar.current.isDateInToday(lesson.start) {
                 return ("Následuje", .orange)
-            } else if Calendar.current.isDateInTomorrow(start) {
+            } else if Calendar.current.isDateInTomorrow(lesson.start) {
                 return ("Zítra", .blue)
             } else {
-                return (BakiDate.weekdayName(for: start), .blue)
+                return (BakiDate.weekdayName(for: lesson.start), .blue)
             }
         }
-        return ("Další", .orange)
     }
 
     var body: some View {
@@ -256,8 +263,8 @@ struct OverviewTimetableCardView: View {
                         .foregroundStyle(status.color)
                         .lineLimit(1)
 
-                    if let hour = lesson.hour, !hour.caption.isEmpty {
-                        Text("• \(hour.caption). hod")
+                    if !lesson.hour.caption.isEmpty {
+                        Text("• \(lesson.hour.caption). hod")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -286,8 +293,8 @@ struct OverviewTimetableCardView: View {
                     .minimumScaleFactor(0.85)
 
                 HStack {
-                    if let hour = lesson.hour, !hour.beginTime.isEmpty, !hour.endTime.isEmpty {
-                        Text("\(hour.beginTime) – \(hour.endTime)")
+                    if let timeRange = lesson.hour.timeRange {
+                        Text(timeRange)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -296,110 +303,54 @@ struct OverviewTimetableCardView: View {
                     Spacer()
 
                     if let change = lesson.atom.change {
-                        HStack(spacing: 2) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 8))
-                            Text(change.displayDescription)
-                                .font(.caption2)
-                        }
-                        .foregroundStyle(.orange)
-                        .lineLimit(1)
+                        ChangeLabel(change: change, iconSize: 8, spacing: 2)
                     }
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: 82)
-            .background(Color.orange.opacity(0.15))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overviewCard(tint: .orange)
         }
     }
 }
 
 struct TimetableCarouselView: View {
-    let lessons: [NextLesson]
+    let lessons: [Lesson]
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedIndex: Int = 0
     @State private var targetIndex: Int
     @State private var isSettled: Bool
     @State private var settledKey: [String] = []
 
-    init(lessons: [NextLesson]) {
+    init(lessons: [Lesson]) {
         self.lessons = lessons
-        let initial = Self.initialIndex(in: lessons)
+        let initial = Lesson.focusIndex(in: lessons)
         _targetIndex = State(initialValue: initial)
         _isSettled = State(initialValue: initial == 0)
-    }
-
-    static func initialIndex(in lessons: [NextLesson]) -> Int {
-        let now = Date()
-        if let activeIndex = lessons.firstIndex(where: { $0.isNow(at: now) && !$0.atom.isCancelled }) {
-            return activeIndex
-        }
-        if let nextIndex = lessons.firstIndex(where: { !$0.atom.isCancelled && ($0.startDate ?? .distantPast) > now }) {
-            return nextIndex
-        }
-        if let activeAny = lessons.firstIndex(where: { $0.isNow(at: now) }) {
-            return activeAny
-        }
-        if let nextAny = lessons.firstIndex(where: { ($0.startDate ?? .distantPast) > now }) {
-            return nextAny
-        }
-        return 0
     }
 
     var body: some View {
         let lessonKeys = lessons.map(\.id)
         VStack(spacing: 4) {
-            ZStack {
-                TabView(selection: $selectedIndex) {
-                    ForEach(lessons.indices, id: \.self) { index in
-                        let lesson = lessons[index]
-                        NavigationLink {
-                            LessonDetailView(
-                                atom: lesson.atom,
-                                day: lesson.day,
-                                subject: lesson.subject,
-                                teacher: lesson.teacher,
-                                room: lesson.room,
-                                hour: lesson.hour
-                            )
-                        } label: {
-                            OverviewTimetableCardView(lesson: lesson)
-                        }
-                        .buttonStyle(.plain)
-                        .tag(index)
-                    }
-                }
-                .tabViewStyle(.page(indexDisplayMode: .never))
-                .opacity(isSettled ? 1 : 0)
-
-                if !isSettled, lessons.indices.contains(targetIndex) {
-                    let lesson = lessons[targetIndex]
-                    NavigationLink {
-                        LessonDetailView(
-                            atom: lesson.atom,
-                            day: lesson.day,
-                            subject: lesson.subject,
-                            teacher: lesson.teacher,
-                            room: lesson.room,
-                            hour: lesson.hour
-                        )
-                    } label: {
-                        OverviewTimetableCardView(lesson: lesson)
-                    }
-                    .buttonStyle(.plain)
+            SettlingPager(
+                ids: Array(lessons.indices),
+                selection: $selectedIndex,
+                isSettled: isSettled,
+                placeholder: lessons.indices.contains(targetIndex) ? targetIndex : nil
+            ) { index in
+                let lesson = lessons[index]
+                cardLink {
+                    LessonDetailView(lesson: lesson)
+                } card: {
+                    OverviewTimetableCardView(lesson: lesson)
                 }
             }
-            .frame(height: 82)
+            .frame(height: overviewCardHeight)
 
             CarouselPageIndicator(count: lessons.count, selectedIndex: isSettled ? selectedIndex : targetIndex)
         }
         .task(id: lessonKeys) {
             guard settledKey != lessonKeys else { return }
 
-            let target = Self.initialIndex(in: lessons)
+            let target = Lesson.focusIndex(in: lessons)
             targetIndex = target
             if target == 0 {
                 selectedIndex = 0
@@ -408,6 +359,7 @@ struct TimetableCarouselView: View {
                 return
             }
 
+            // Show the pager only once it has actually moved to the target page.
             isSettled = false
             selectedIndex = 0
             try? await Task.sleep(for: .milliseconds(50))
@@ -420,7 +372,7 @@ struct TimetableCarouselView: View {
         }
         .onChange(of: scenePhase) {
             if scenePhase == .active {
-                let target = Self.initialIndex(in: lessons)
+                let target = Lesson.focusIndex(in: lessons)
                 targetIndex = target
                 selectedIndex = target
                 isSettled = true
@@ -435,8 +387,7 @@ struct OverviewMessageCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
-                let senderName = message.sender?.name ?? message.relevantName
-                Text(senderName?.isEmpty == false ? senderName! : "Zpráva")
+                Text(message.senderName ?? "Zpráva")
                     .font(.caption2)
                     .bold()
                     .foregroundStyle(.red)
@@ -452,8 +403,7 @@ struct OverviewMessageCardView: View {
                 }
             }
 
-            let title = message.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            Text(title.isEmpty ? "Zpráva" : title)
+            Text(message.title?.nonBlank ?? "Zpráva")
                 .font(.headline)
                 .bold()
                 .lineLimit(1)
@@ -468,42 +418,7 @@ struct OverviewMessageCardView: View {
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: 82)
-        .background(Color.red.opacity(0.15))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-}
-
-struct MessagesCarouselView: View {
-    let messages: [KomensMessage]
-    @State private var selectedIndex: Int = 0
-
-    var body: some View {
-        VStack(spacing: 4) {
-            TabView(selection: $selectedIndex) {
-                ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
-                    NavigationLink {
-                        MessageDetailView(message: message)
-                    } label: {
-                        OverviewMessageCardView(message: message)
-                    }
-                    .buttonStyle(.plain)
-                    .tag(index)
-                }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .frame(height: 82)
-
-            CarouselPageIndicator(count: messages.count, selectedIndex: min(selectedIndex, max(0, messages.count - 1)))
-        }
-        .onChange(of: messages.map(\.id)) {
-            if selectedIndex >= messages.count || selectedIndex < 0 {
-                selectedIndex = 0
-            }
-        }
+        .overviewCard(tint: .red)
     }
 }
 
@@ -548,12 +463,7 @@ struct OverviewHomeworkCardView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: 82)
-        .background(Color.green.opacity(0.15))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overviewCard(tint: .green)
     }
 }
 
@@ -584,42 +494,7 @@ struct OverviewHomeworkDoneCardView: View {
                 .font(.title2)
                 .foregroundStyle(.green)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: 82)
-        .background(Color.green.opacity(0.15))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-}
-
-struct HomeworksCarouselView: View {
-    let homeworks: [Homework]
-    let store: HomeworkStore
-    @State private var selectedIndex: Int = 0
-
-    var body: some View {
-        VStack(spacing: 4) {
-            TabView(selection: $selectedIndex) {
-                ForEach(homeworks.indices, id: \.self) { index in
-                    let homework = homeworks[index]
-                    NavigationLink {
-                        HomeworkDetailView(store: store, homeworkID: homework.id)
-                    } label: {
-                        OverviewHomeworkCardView(homework: homework)
-                    }
-                    .buttonStyle(.plain)
-                    .tag(index)
-                }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .frame(height: 82)
-            .onChange(of: homeworks.map(\.id)) {
-                selectedIndex = min(selectedIndex, max(0, homeworks.count - 1))
-            }
-
-            CarouselPageIndicator(count: homeworks.count, selectedIndex: selectedIndex)
-        }
+        .overviewCard(tint: .green)
     }
 }
 
@@ -663,12 +538,7 @@ struct MarksCarouselSkeleton: View {
                     .font(.system(size: 34, weight: .bold))
                     .padding(.trailing, 2)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: 82)
-            .background(Color.blue.opacity(0.15))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overviewCard(tint: .blue)
             .skeletonPulse()
 
             CarouselIndicatorSkeleton()
@@ -705,12 +575,7 @@ struct TimetableCarouselSkeleton: View {
                 Text("08:55 – 09:40")
                     .font(.caption2)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: 82)
-            .background(Color.orange.opacity(0.15))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overviewCard(tint: .orange)
             .skeletonPulse()
 
             CarouselIndicatorSkeleton()
@@ -738,12 +603,7 @@ struct MessagesCarouselSkeleton: View {
                 Text("Text zprávy z Komens")
                     .font(.caption2)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: 82)
-            .background(Color.red.opacity(0.15))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overviewCard(tint: .red)
             .skeletonPulse()
 
             CarouselIndicatorSkeleton()
@@ -771,12 +631,7 @@ struct HomeworksCarouselSkeleton: View {
                 Text("Pracovní list str. 12")
                     .font(.caption2)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: 82)
-            .background(Color.green.opacity(0.15))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overviewCard(tint: .green)
             .skeletonPulse()
 
             CarouselIndicatorSkeleton()
@@ -875,12 +730,7 @@ private struct OverviewEmptyEditTileCard: View {
 
             Spacer()
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: 82)
-        .background(tile.tint.opacity(0.15))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overviewCard(tint: tile.tint)
     }
 }
 
@@ -952,9 +802,9 @@ struct Overview: View {
     @State private var noticeMessages: [KomensMessage]
     @State private var homeworkStore: HomeworkStore
 
-    @State private var latestMarks: [OverviewMark]
+    @State private var latestMarks: [SubjectMark]
     @State private var latestMessages: [KomensMessage]
-    @State private var displayedDayLessons: [NextLesson]
+    @State private var displayedDayLessons: [Lesson]
 
     @State private var activeTiles: [OverviewTile] = OverviewTile.loadActiveTiles()
     @State private var isEditing = false
@@ -962,7 +812,7 @@ struct Overview: View {
     @State private var dragOffset: CGFloat = 0
     @State private var dragOriginOffset: CGFloat = 0
 
-    @State private var isLoading: Bool
+    @State private var isLoading = true
     @State private var hasLoaded = false
     @State private var lastLoadedAt: Date?
     @State private var showsSkeleton = false
@@ -970,35 +820,20 @@ struct Overview: View {
 
     init() {
         let cachedSubjects = BakiClient.shared.cachedMarks()?.subjects ?? []
-        let cachedTimetable = BakiClient.shared.cachedTimetable(for: Self.initialTimetableQueryDate())
+        let cachedTimetable = BakiClient.shared.cachedTimetable(for: BakiDate.timetableAnchorDate())
             ?? CredentialStorage.cachedTimetable
         let cachedReceived = BakiClient.shared.cachedMessages(type: .received) ?? []
         let cachedNotices = BakiClient.shared.cachedMessages(type: .noticeboard) ?? []
-        let store = HomeworkStore()
 
         _subjects = State(initialValue: cachedSubjects)
         _timetable = State(initialValue: cachedTimetable)
         _receivedMessages = State(initialValue: cachedReceived)
         _noticeMessages = State(initialValue: cachedNotices)
-        _homeworkStore = State(initialValue: store)
+        _homeworkStore = State(initialValue: HomeworkStore())
 
         _latestMarks = State(initialValue: Self.makeLatestMarks(from: cachedSubjects))
         _latestMessages = State(initialValue: Self.makeLatestMessages(cachedReceived + cachedNotices))
         _displayedDayLessons = State(initialValue: Self.lessons(from: cachedTimetable))
-
-        let hasCache = cachedTimetable != nil
-            || !cachedSubjects.isEmpty
-            || !cachedReceived.isEmpty
-            || !cachedNotices.isEmpty
-            || store.hasLoaded
-        _isLoading = State(initialValue: !hasCache)
-    }
-
-    private static func initialTimetableQueryDate() -> Date {
-        let now = Date()
-        let weekday = Calendar.current.component(.weekday, from: now)
-        let daysAhead = weekday == 7 ? 2 : (weekday == 1 ? 1 : 0)
-        return daysAhead > 0 ? (Calendar.current.date(byAdding: .day, value: daysAhead, to: now) ?? now) : now
     }
 
     private var availableTiles: [OverviewTile] {
@@ -1008,13 +843,12 @@ struct Overview: View {
     private enum LoadResult {
         case marks(MarksResponse?)
         case timetable(TimetableResponse?)
-        case received([KomensMessage]?)
-        case notices([KomensMessage]?)
-        case homeworks([Homework]?)
+        case messages(received: [KomensMessage]?, notices: [KomensMessage]?)
+        case homeworks(succeeded: Bool)
     }
 
     private var hasAnyData: Bool {
-        timetable != nil || !subjects.isEmpty || !receivedMessages.isEmpty || !noticeMessages.isEmpty || homeworkStore.hasLoaded
+        timetable != nil || !subjects.isEmpty || !receivedMessages.isEmpty || !noticeMessages.isEmpty || homeworkStore.hasResult
     }
 
     private var pendingHomeworks: [Homework] {
@@ -1026,31 +860,8 @@ struct Overview: View {
         )
     }
 
-    private static func makeLatestMarks(from subjects: [SubjectMarks]) -> [OverviewMark] {
-        let all = subjects.flatMap { sm in
-            sm.marks.map { mark in
-                OverviewMark(
-                    mark: mark,
-                    subject: sm.subject,
-                    averageText: sm.averageText,
-                    subjectNote: sm.subjectNote
-                )
-            }
-        }
-        let dated = all.map { ($0, $0.mark.parsedDate ?? .distantPast) }
-        return dated.sorted { a, b in
-            if a.1 != b.1 {
-                return a.1 > b.1
-            }
-            let new1 = a.0.mark.isNew == true
-            let new2 = b.0.mark.isNew == true
-            if new1 != new2 {
-                return new1
-            }
-            return a.0.mark.id > b.0.mark.id
-        }
-        .prefix(5)
-        .map(\.0)
+    private static func makeLatestMarks(from subjects: [SubjectMarks]) -> [SubjectMark] {
+        Array(SubjectMark.recent(from: subjects).prefix(5))
     }
 
     private static func makeLatestMessages(_ messages: [KomensMessage]) -> [KomensMessage] {
@@ -1067,76 +878,34 @@ struct Overview: View {
         .map(\.0)
     }
 
-    private static func lessons(from timetable: TimetableResponse?) -> [NextLesson] {
+    /// Today's lessons while some are still ahead, else the next day with lessons,
+    /// else today's (finished) lessons, else the last day with lessons.
+    private static func lessons(from timetable: TimetableResponse?) -> [Lesson] {
         guard let timetable else { return [] }
         let now = Date()
         let calendar = Calendar.current
 
-        let sortedDays = timetable.days.compactMap { day -> (day: Day, date: Date)? in
-            guard let d = BakiDate.parse(day.date) else { return nil }
-            return (day, d)
-        }.sorted { $0.date < $1.date }
+        let sortedDays = timetable.days
+            .compactMap { day in BakiDate.parse(day.date).map { (day: day, date: $0) } }
+            .sorted { $0.date < $1.date }
 
-        func lessons(for day: Day, on dayDate: Date) -> [NextLesson] {
-            let groupedAtoms = Dictionary(grouping: day.atoms, by: { $0.hourId })
-            var list: [NextLesson] = []
-            for hourId in groupedAtoms.keys.sorted() {
-                guard let atoms = groupedAtoms[hourId],
-                      let hour = timetable.hour(id: hourId),
-                      let dates = hour.dates(on: dayDate) else {
-                    continue
-                }
-
-                let validAtoms = atoms.filter { $0.subjectId != nil || $0.change != nil || $0.theme != nil }
-                guard !validAtoms.isEmpty else { continue }
-
-                let selectedAtom = validAtoms.first(where: { !$0.isCancelled }) ?? validAtoms[0]
-
-                list.append(NextLesson(
-                    atom: selectedAtom,
-                    day: day,
-                    subject: timetable.subject(id: selectedAtom.subjectId),
-                    teacher: timetable.teacher(id: selectedAtom.teacherId),
-                    room: timetable.room(id: selectedAtom.roomId),
-                    hour: hour,
-                    startDate: dates.start,
-                    endDate: dates.end
-                ))
-            }
-            return list
+        let todayLessons = sortedDays
+            .first { calendar.isDateInToday($0.date) }
+            .map { timetable.lessons(in: $0.day) } ?? []
+        if todayLessons.contains(where: { $0.end > now }) {
+            return todayLessons
         }
 
-        var todayLessons: [NextLesson] = []
-        if let today = sortedDays.first(where: { calendar.isDateInToday($0.date) }) {
-            todayLessons = lessons(for: today.day, on: today.date)
-            if todayLessons.contains(where: { ($0.endDate ?? .distantPast) > now }) {
-                return todayLessons
-            }
-        }
-
-        for entry in sortedDays where entry.date > now && !calendar.isDateInToday(entry.date) {
-            let list = lessons(for: entry.day, on: entry.date)
-            if !list.isEmpty { return list }
+        let laterDays = sortedDays.filter { $0.date > now && !calendar.isDateInToday($0.date) }
+        if let next = laterDays.lazy.map({ timetable.lessons(in: $0.day) }).first(where: { !$0.isEmpty }) {
+            return next
         }
 
         if !todayLessons.isEmpty {
             return todayLessons
         }
 
-        for entry in sortedDays.reversed() {
-            let list = lessons(for: entry.day, on: entry.date)
-            if !list.isEmpty { return list }
-        }
-
-        return []
-    }
-
-    private func rebuildMarks() {
-        latestMarks = Self.makeLatestMarks(from: subjects)
-    }
-
-    private func rebuildMessages() {
-        latestMessages = Self.makeLatestMessages(receivedMessages + noticeMessages)
+        return sortedDays.reversed().lazy.map { timetable.lessons(in: $0.day) }.first { !$0.isEmpty } ?? []
     }
 
     private func rebuildLessons() {
@@ -1148,7 +917,13 @@ struct Overview: View {
         switch tile {
         case .marks:
             if !latestMarks.isEmpty {
-                MarksCarouselView(marks: latestMarks)
+                OverviewCarousel(items: latestMarks) { item in
+                    cardLink {
+                        MarkDetailView(item: item)
+                    } card: {
+                        OverviewMarkCardView(item: item)
+                    }
+                }
             } else if isLoading && subjects.isEmpty {
                 MarksCarouselSkeleton()
             }
@@ -1160,20 +935,31 @@ struct Overview: View {
             }
         case .messages:
             if !latestMessages.isEmpty {
-                MessagesCarouselView(messages: latestMessages)
+                OverviewCarousel(items: latestMessages) { message in
+                    cardLink {
+                        MessageDetailView(message: message)
+                    } card: {
+                        OverviewMessageCardView(message: message)
+                    }
+                }
             } else if isLoading && receivedMessages.isEmpty && noticeMessages.isEmpty {
                 MessagesCarouselSkeleton()
             }
         case .homeworks:
             if !pendingHomeworks.isEmpty {
-                HomeworksCarouselView(homeworks: pendingHomeworks, store: homeworkStore)
-            } else if homeworkStore.hasLoaded {
-                NavigationLink {
+                OverviewCarousel(items: pendingHomeworks) { homework in
+                    cardLink {
+                        HomeworkDetailView(store: homeworkStore, homeworkID: homework.id)
+                    } card: {
+                        OverviewHomeworkCardView(homework: homework)
+                    }
+                }
+            } else if homeworkStore.hasResult {
+                cardLink {
                     HomeworkScreen()
-                } label: {
+                } card: {
                     OverviewHomeworkDoneCardView()
                 }
-                .buttonStyle(.plain)
             } else if isLoading {
                 HomeworksCarouselSkeleton()
             }
@@ -1223,7 +1009,7 @@ struct Overview: View {
             }
         case .timetable:
             if !displayedDayLessons.isEmpty {
-                OverviewTimetableCardView(lesson: displayedDayLessons[TimetableCarouselView.initialIndex(in: displayedDayLessons)])
+                OverviewTimetableCardView(lesson: displayedDayLessons[Lesson.focusIndex(in: displayedDayLessons)])
             } else {
                 OverviewEmptyEditTileCard(tile: .timetable)
             }
@@ -1236,7 +1022,7 @@ struct Overview: View {
         case .homeworks:
             if let first = pendingHomeworks.first {
                 OverviewHomeworkCardView(homework: first)
-            } else if homeworkStore.hasLoaded {
+            } else if homeworkStore.hasResult {
                 OverviewHomeworkDoneCardView()
             } else {
                 OverviewEmptyEditTileCard(tile: .homeworks)
@@ -1437,9 +1223,6 @@ struct Overview: View {
             OverviewTile.saveActiveTiles(activeTiles)
         }
         .navigationBarBackButtonHidden(true)
-        .onAppear {
-            PhoneLinkManager.shared.stopHandoff()
-        }
         .onChange(of: scenePhase) {
             if scenePhase == .active {
                 rebuildLessons()
@@ -1462,32 +1245,22 @@ struct Overview: View {
         isLoading = true
         defer { isLoading = false }
 
-        var anySucceeded = false
-        var pendingMessageResults = 2
-        var received: [KomensMessage]?
-        var notices: [KomensMessage]?
-
         await BakiClient.shared.ensureFreshSession()
         guard !Task.isCancelled else { return }
 
+        var anySucceeded = false
+        let timetableDate = BakiDate.timetableAnchorDate()
+        let homeworkStore = homeworkStore
+
         await withTaskGroup(of: LoadResult.self) { group in
             group.addTask { .marks(try? await BakiClient.shared.fetchMarks()) }
+            group.addTask { .timetable(try? await BakiClient.shared.fetchTimetable(date: timetableDate)) }
             group.addTask {
-                let now = Date()
-                let weekday = Calendar.current.component(.weekday, from: now)
-                let daysAhead = weekday == 7 ? 2 : (weekday == 1 ? 1 : 0)
-                let queryDate = daysAhead > 0 ? Calendar.current.date(byAdding: .day, value: daysAhead, to: now) : nil
-                return .timetable(try? await BakiClient.shared.fetchTimetable(date: queryDate))
+                async let received = try? BakiClient.shared.fetchMessages(type: .received)
+                async let notices = try? BakiClient.shared.fetchMessages(type: .noticeboard)
+                return await .messages(received: received, notices: notices)
             }
-            group.addTask { .received(try? await BakiClient.shared.fetchMessages(type: .received)) }
-            group.addTask { .notices(try? await BakiClient.shared.fetchMessages(type: .noticeboard)) }
-            group.addTask {
-                let calendar = Calendar.current
-                let today = calendar.startOfDay(for: Date())
-                let from = calendar.date(byAdding: .day, value: -30, to: today) ?? today
-                let to = calendar.date(byAdding: .day, value: 60, to: today) ?? today
-                return .homeworks(try? await BakiClient.shared.fetchHomeworks(from: from, to: to))
-            }
+            group.addTask { .homeworks(succeeded: await homeworkStore.load()) }
 
             for await result in group {
                 if Task.isCancelled {
@@ -1499,39 +1272,24 @@ struct Overview: View {
                     guard let marks else { break }
                     anySucceeded = true
                     subjects = marks.subjects
-                    rebuildMarks()
+                    latestMarks = Self.makeLatestMarks(from: subjects)
 
                 case .timetable(let fetched):
                     if let fetched {
                         anySucceeded = true
                         timetable = fetched
-                    } else if timetable == nil {
-                        timetable = CredentialStorage.cachedTimetable
                     }
                     rebuildLessons()
 
-                case .received(let messages):
-                    received = messages
-                    pendingMessageResults -= 1
-                case .notices(let messages):
-                    notices = messages
-                    pendingMessageResults -= 1
-
-                case .homeworks(let fetched):
-                    guard let fetched else { break }
+                case .messages(let received, let notices):
+                    guard received != nil || notices != nil else { break }
                     anySucceeded = true
-                    homeworkStore.homeworks = fetched
-                    homeworkStore.hasLoaded = true
-                }
+                    if let received { receivedMessages = received }
+                    if let notices { noticeMessages = notices }
+                    latestMessages = Self.makeLatestMessages(receivedMessages + noticeMessages)
 
-                if pendingMessageResults == 0 {
-                    pendingMessageResults = -1
-                    if received != nil || notices != nil {
-                        anySucceeded = true
-                        if let received { receivedMessages = received }
-                        if let notices { noticeMessages = notices }
-                        rebuildMessages()
-                    }
+                case .homeworks(let succeeded):
+                    anySucceeded = anySucceeded || succeeded
                 }
             }
         }

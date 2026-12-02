@@ -5,12 +5,68 @@ enum LessonStatus: Equatable {
     case past
     case active(progress: Double, minutesLeft: Int)
     case next(minutesUntil: Int)
+
+    var isActive: Bool {
+        if case .active = self { return true }
+        return false
+    }
+
+    var isNext: Bool {
+        if case .next = self { return true }
+        return false
+    }
+}
+
+/// View modes of the Rozvrh screen. The raw values are persisted by `SavedMode`.
+enum TimetableMode: String, CaseIterable, Identifiable {
+    case day = "Den"
+    case week = "Týden"
+    case calendar = "Kalendář"
+    case permanent = "Stálý"
+
+    var id: Self { self }
+
+    var systemImage: String {
+        switch self {
+        case .day: return "calendar.day.timeline.left"
+        case .week: return "calendar"
+        case .calendar: return "calendar.badge.clock"
+        case .permanent: return "tablecells"
+        }
+    }
 }
 
 struct TimetableLessonItem: Identifiable {
     let id: String
     let index: Int
     let atom: Atom
+}
+
+/// Identifies a lesson picked in a list.
+struct LessonSelection: Hashable {
+    let dayID: String
+    let atomID: String
+}
+
+/// A lesson with the day and timetable it belongs to: everything its row and detail need.
+struct SelectedLesson {
+    let day: Day
+    let atom: Atom
+    let timetable: TimetableResponse?
+
+    var id: LessonSelection { LessonSelection(dayID: day.id, atomID: atom.id) }
+}
+
+extension Day {
+    /// "Pondělí", from the date when there is one.
+    var weekdayName: String {
+        BakiDate.weekdayName(dayOfWeek: dayOfWeek, date: BakiDate.parse(date))
+    }
+
+    /// "15. 1.", or nil when the day has no date.
+    var shortDateText: String? {
+        BakiDate.parse(date).map { TimetableLogic.shortDateFormatter.string(from: $0) }
+    }
 }
 
 enum TimetableLogic {
@@ -29,15 +85,16 @@ enum TimetableLogic {
         return formatter
     }()
 
-    static var todayWeekday: Int {
-        let weekday = (Calendar.current.component(.weekday, from: Date()) + 5) % 7 + 1
-        return weekday >= 6 ? 1 : weekday
+    /// Today's weekday, Monday = 1 … Sunday = 7.
+    private static var currentWeekday: Int {
+        (Calendar.current.component(.weekday, from: Date()) + 5) % 7 + 1
     }
 
-    static var todayWeekOffset: Int {
-        let weekday = (Calendar.current.component(.weekday, from: Date()) + 5) % 7 + 1
-        return weekday >= 6 ? 1 : 0
-    }
+    /// The weekday the timetable opens on: today, or next Monday at the weekend.
+    static var todayWeekday: Int { currentWeekday >= 6 ? 1 : currentWeekday }
+
+    /// The week the timetable opens on: this one, or next week at the weekend.
+    static var todayWeekOffset: Int { currentWeekday >= 6 ? 1 : 0 }
 
     static func weekInterval(for offset: Int) -> DateInterval? {
         guard let shifted = calendar.date(byAdding: .weekOfYear, value: offset, to: Date()) else { return nil }
@@ -55,7 +112,7 @@ enum TimetableLogic {
         if result.isEmpty, let cached = CredentialStorage.cachedTimetable {
             for offset in [0, 1] {
                 if let week = weekInterval(for: offset),
-                   cached.days.contains(where: { BakiDate.parse($0.date).map(week.contains) == true }) {
+                   cached.days.contains(where: { guard let d = BakiDate.parse($0.date) else { return false }; return d >= week.start && d < week.end }) {
                     return [offset: cached]
                 }
             }
@@ -69,14 +126,36 @@ enum TimetableLogic {
         return "\(shortDateFormatter.string(from: start)) – \(shortDateFormatter.string(from: friday))"
     }
 
+    /// `weekday` if `days` has it, else the first day's weekday.
+    static func weekday(_ weekday: Int, in days: [Day]) -> Int {
+        days.contains { $0.dayOfWeek == weekday } ? weekday : (days.first?.dayOfWeek ?? weekday)
+    }
+
     static func lessonRowID(day: Day, index: Int) -> String {
-        "\(day.date)|\(index)"
+        "\(day.id)|\(index)"
     }
 
     static func lessonItems(from lessons: [Atom], in day: Day) -> [TimetableLessonItem] {
         lessons.enumerated().map { index, atom in
             TimetableLessonItem(id: lessonRowID(day: day, index: index), index: index, atom: atom)
         }
+    }
+
+    /// The lesson a `lessonRowID` points to.
+    static func lesson(rowID: String, in timetable: TimetableResponse) -> SelectedLesson? {
+        guard let separator = rowID.lastIndex(of: "|"),
+              let index = Int(rowID[rowID.index(after: separator)...]),
+              let day = timetable.days.first(where: { $0.id == rowID[..<separator] }) else { return nil }
+        let lessons = lessons(in: day)
+        guard lessons.indices.contains(index) else { return nil }
+        return SelectedLesson(day: day, atom: lessons[index], timetable: timetable)
+    }
+
+    /// The selected lesson, if the timetable still has it.
+    static func lesson(_ selection: LessonSelection, in timetable: TimetableResponse) -> SelectedLesson? {
+        guard let day = timetable.days.first(where: { $0.id == selection.dayID }),
+              let atom = lessons(in: day).first(where: { $0.id == selection.atomID }) else { return nil }
+        return SelectedLesson(day: day, atom: atom, timetable: timetable)
     }
 
     static func lessons(in day: Day) -> [Atom] {
@@ -110,60 +189,82 @@ enum TimetableLogic {
     }
 }
 
-#if os(iOS)
-struct TimetableScreen: View {
-    fileprivate enum Mode: String, CaseIterable, Identifiable {
-        case day = "Den"
-        case week = "Týden"
-        case calendar = "Kalendář"
+/// The weekly timetables around today and the permanent timetable, shared by the iOS and Mac
+/// screens: they start from the cache and refresh from the server.
+@Observable
+final class TimetableStore {
+    private(set) var weeks: [Int: TimetableResponse] = TimetableLogic.initialWeeks()
+    /// Bumped every time a week is fetched, so views showing it refresh.
+    private(set) var weekVersions: [Int: Int] = [:]
+    /// Weeks whose fetch failed with no cached copy to show.
+    private(set) var failedWeeks: Set<Int> = []
 
-        var id: Self { self }
+    let permanent: RemoteStore<TimetableResponse?> = RemoteStore(
+        cached: BakiClient.shared.cachedPermanentTimetable(),
+        placeholder: nil,
+        prepare: { $0 }
+    ) {
+        try await BakiClient.shared.fetchPermanentTimetable()
+    }
 
-        var systemImage: String {
-            switch self {
-            case .day: return "calendar.day.timeline.left"
-            case .week: return "calendar"
-            case .calendar: return "calendar.badge.clock"
+    /// True until a week without a cached copy has finished its first fetch.
+    func isLoadingFirstTime(week offset: Int) -> Bool {
+        weeks[offset] == nil && !failedWeeks.contains(offset)
+    }
+
+    /// Fetches a week, then its neighbours that aren't loaded yet, so swiping to them is instant.
+    func loadWeek(_ offset: Int) async {
+        await fetchWeek(offset)
+        for neighbour in [offset + 1, offset - 1]
+        where TimetableLogic.weekRange.contains(neighbour) && weeks[neighbour] == nil {
+            await fetchWeek(neighbour)
+        }
+    }
+
+    func fetchWeek(_ offset: Int) async {
+        // Only the current week becomes the widget's timetable.
+        let updatesCache = offset == TimetableLogic.todayWeekOffset
+        let date = offset == 0 ? nil : TimetableLogic.weekInterval(for: offset)?.start
+        do {
+            let response = try await BakiClient.shared.fetchTimetable(date: date, updatesCache: updatesCache)
+            guard !Task.isCancelled else { return }
+            weeks[offset] = response
+            weekVersions[offset, default: 0] += 1
+            failedWeeks.remove(offset)
+        } catch {
+            guard !error.isCancellation, !Task.isCancelled else { return }
+            if weeks[offset] == nil {
+                failedWeeks.insert(offset)
             }
         }
     }
 
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @Environment(\.allowsDuoSplit) private var allowsDuoSplit
+    /// Shows the week as loading again and refetches it.
+    func retryWeek(_ offset: Int) async {
+        failedWeeks.remove(offset)
+        await fetchWeek(offset)
+    }
+}
 
-    @State private var mode: Mode = SavedMode.load("timetable", default: .day)
+#if os(iOS)
+struct TimetableScreen: View {
+    private var duoSplit = DuoSplitState()
+
+    @State private var store = TimetableStore()
+    @State private var mode: TimetableMode = SavedMode.load("timetable", default: .day)
     @State private var weekOffset = TimetableLogic.todayWeekOffset
     @State private var selectedWeekday = TimetableLogic.todayWeekday
-    @State private var dayScrollPosition = ScrollPosition(id: TimetableLogic.todayWeekday)
+    /// Position of the day pager or the calendar pager (never both on screen).
+    @State private var pagerPosition = ScrollPosition(id: TimetableLogic.todayWeekday)
     @State private var dayHeights: [Int: CGFloat] = [:]
-    @State private var calendarScrollPosition = ScrollPosition(id: TimetableLogic.todayWeekday)
-    @AppStorage("timetable.calendarHourHeight") private var calendarStoredHourHeight: Double = TimetableCalendarLayout.defaultHourHeight
+    @AppStorage(TimetableCalendarLayout.hourHeightKey) private var calendarStoredHourHeight = TimetableCalendarLayout.defaultHourHeight
     @State private var calendarLiveHourHeight: CGFloat?
     @State private var calendarViewportHeight: CGFloat = 0
     @State private var scrollContainerSize: CGSize = .zero
-
-    private var calendarHourHeight: CGFloat {
-        TimetableCalendarLayout.clampedHourHeight(calendarLiveHourHeight ?? CGFloat(calendarStoredHourHeight))
-    }
     @State private var expandedViewportHeight: CGFloat = 0
-    @State private var weeks: [Int: TimetableResponse] = TimetableLogic.initialWeeks()
-    @State private var weekVersions: [Int: Int] = [:]
-    @State private var loadedWeeks: Set<Int> = []
-    @State private var failedWeeks: Set<Int> = []
     /// Mirrors !isShowingToday but changes inside withAnimation, so only the toolbar animates.
     @State private var showsTodayButton = false
-    @State private var selectedLesson: SelectedLesson?
-
-    private struct SelectedLesson: Equatable {
-        let day: Day
-        let atom: Atom
-        let timetable: TimetableResponse?
-
-        static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.day.id == rhs.day.id && lhs.atom.id == rhs.atom.id
-        }
-    }
+    @State private var selectedLesson: LessonSelection?
 
     nonisolated private struct DayPageGeometry: Equatable, Sendable {
         let weekOffset: Int
@@ -176,32 +277,53 @@ struct TimetableScreen: View {
         let safeHeight: CGFloat
     }
 
-    private var usesDuoSplit: Bool {
-        allowsDuoSplit && DuoEnvironment.isSplitAvailable(
-            horizontalSizeClass: horizontalSizeClass,
-            verticalSizeClass: verticalSizeClass
-        )
+    private var calendarHourHeight: CGFloat {
+        TimetableCalendarLayout.hourHeight(live: calendarLiveHourHeight, stored: calendarStoredHourHeight)
     }
 
     private var isShowingToday: Bool {
-        weekOffset == TimetableLogic.todayWeekOffset && (mode == .week || selectedWeekday == TimetableLogic.todayWeekday)
+        mode == .permanent || (weekOffset == TimetableLogic.todayWeekOffset && (mode == .week || selectedWeekday == TimetableLogic.todayWeekday))
     }
 
-    /// The day shown in day/calendar mode, nil in week mode or before the week has loaded.
+    private var activeTimetable: TimetableResponse? {
+        mode == .permanent ? store.permanent.value : store.weeks[weekOffset]
+    }
+
+    /// The day shown in day/calendar mode, nil in week/permanent mode or before the week has loaded.
     private var selectedDay: Day? {
-        guard mode != .week, let days = weeks[weekOffset]?.days, !days.isEmpty else { return nil }
+        guard mode == .day || mode == .calendar, let days = store.weeks[weekOffset]?.days, !days.isEmpty else { return nil }
         return days.first { $0.dayOfWeek == selectedWeekday } ?? days[0]
     }
 
-    private func dayMenuTitle(for day: Day) -> String {
-        guard let date = BakiDate.parse(day.date) else { return dayName(for: day) }
-        return "\(dayName(for: day)) \(TimetableLogic.shortDateFormatter.string(from: date))"
+    /// In a Duo split a tapped lesson is selected for the detail pane; otherwise it is pushed.
+    private var selectLesson: ((LessonSelection) -> Void)? {
+        duoSplit.isActive ? { selectedLesson = $0 } : nil
+    }
+
+    /// The lesson in the Duo detail pane: the one the user picked, else the running, next or first
+    /// lesson of the shown day.
+    private func resolvedLesson(now: Date) -> SelectedLesson? {
+        guard let timetable = activeTimetable else { return nil }
+        if let selectedLesson, let lesson = TimetableLogic.lesson(selectedLesson, in: timetable) {
+            return lesson
+        }
+        guard duoSplit.isActive,
+              let day = selectedDay ?? timetable.days.first(where: { TimetableLogic.isToday($0) }) ?? timetable.days.first else {
+            return nil
+        }
+        let lessons = TimetableLogic.lessons(in: day)
+        guard !lessons.isEmpty else { return nil }
+        let statuses = TimetableLogic.statuses(for: lessons, in: day, timetable: timetable, now: now)
+        let index = lessons.indices.first { statuses[$0]?.isActive == true }
+            ?? lessons.indices.first { statuses[$0]?.isNext == true }
+            ?? 0
+        return SelectedLesson(day: day, atom: lessons[index], timetable: timetable)
     }
 
     /// Floating glass button showing the selected day; opens a system glass menu to pick another.
     @ViewBuilder
     private var dayMenuButton: some View {
-        if let selected = selectedDay, let days = weeks[weekOffset]?.days {
+        if let selected = selectedDay, let days = store.weeks[weekOffset]?.days {
             let dayNumber = BakiDate.parse(selected.date).map { Calendar.current.component(.day, from: $0) }
 
             Menu {
@@ -210,13 +332,14 @@ struct TimetableScreen: View {
                     set: { weekday in withAnimation { selectedWeekday = weekday } }
                 )) {
                     ForEach(days) { day in
-                        Text(dayMenuTitle(for: day)).tag(day.dayOfWeek)
+                        Text([day.weekdayName, day.shortDateText].compactMap { $0 }.joined(separator: " "))
+                            .tag(day.dayOfWeek)
                     }
                 }
                 .pickerStyle(.inline)
             } label: {
                 VStack(spacing: 0) {
-                    Text(String(dayName(for: selected).prefix(2)))
+                    Text(String(selected.weekdayName.prefix(2)))
                         .font(.caption2.weight(.semibold))
                     Text(dayNumber.map(String.init) ?? "")
                         .font(.title3.weight(.semibold))
@@ -230,23 +353,22 @@ struct TimetableScreen: View {
             .buttonStyle(.glass)
             .buttonBorderShape(.circle)
             .accessibilityLabel("Vybrat den")
-            .accessibilityValue(dayName(for: selected))
+            .accessibilityValue(selected.weekdayName)
         }
     }
 
     var body: some View {
         DuoAdaptiveSplit(primaryRatio: 0.48) {
-            primaryPane
-                .duoFloatingOverlay(isVisible: selectedDay != nil) {
-                    dayMenuButton
-                }
-        } primary: {
-            primaryPane
-                .duoFloatingOverlay(isVisible: selectedDay != nil) {
-                    dayMenuButton
-                }
+            TimelineView(.everyMinute) { context in
+                content(now: context.date)
+            }
+            .duoFloatingOverlay(isVisible: selectedDay != nil) {
+                dayMenuButton
+            }
         } secondary: {
-            detailPane
+            TimelineView(.everyMinute) { context in
+                detailPane(now: context.date)
+            }
         }
         .navigationTitle("Rozvrh")
         .duoPrefersTabBarCompression()
@@ -255,40 +377,25 @@ struct TimetableScreen: View {
         .onChange(of: isShowingToday) { _, showing in
             withAnimation { showsTodayButton = !showing }
         }
-        .modifier(TimetableToolbarModifier(
+        .modifier(TimetableToolbar(
             showsTodayButton: showsTodayButton,
             weekOffset: weekOffset,
             mode: $mode,
             goToToday: goToToday,
             changeWeek: changeWeek
         ))
-        .task(id: weekOffset) {
-            await loadTimetable(offset: weekOffset)
-            for neighbour in [weekOffset + 1, weekOffset - 1]
-            where TimetableLogic.weekRange.contains(neighbour) && weeks[neighbour] == nil {
-                await loadTimetable(offset: neighbour)
+        .task(id: weekOffset) { await store.loadWeek(weekOffset) }
+        .task(id: mode) {
+            if mode == .permanent && store.permanent.value == nil {
+                await store.permanent.load()
             }
         }
     }
 
-    private var primaryPane: some View {
-        TimelineView(.everyMinute) { context in
-            content(now: context.date)
-        }
-    }
-
     @ViewBuilder
-    private var detailPane: some View {
-        if let lesson = resolvedSelectedLesson {
-            LessonDetailView(
-                atom: lesson.atom,
-                day: lesson.day,
-                subject: lesson.timetable?.subject(id: lesson.atom.subjectId),
-                teacher: lesson.timetable?.teacher(id: lesson.atom.teacherId),
-                room: lesson.timetable?.room(id: lesson.atom.roomId),
-                hour: lesson.timetable?.hour(id: lesson.atom.hourId),
-                isEmbeddedInSplit: true
-            )
+    private func detailPane(now: Date) -> some View {
+        if let lesson = resolvedLesson(now: now) {
+            LessonDetailView(lesson: lesson, isEmbeddedInSplit: true)
         } else {
             ContentUnavailableView(
                 "Vyberte hodinu",
@@ -298,68 +405,137 @@ struct TimetableScreen: View {
         }
     }
 
-    private var resolvedSelectedLesson: SelectedLesson? {
-        if let selectedLesson,
-           let currentTimetable = weeks[weekOffset],
-           let currentDay = currentTimetable.days.first(where: { $0.id == selectedLesson.day.id }),
-           let currentAtom = TimetableLogic.lessons(in: currentDay).first(where: { $0.id == selectedLesson.atom.id }) {
-            return SelectedLesson(day: currentDay, atom: currentAtom, timetable: currentTimetable)
-        }
-        guard usesDuoSplit,
-              let timetable = weeks[weekOffset],
-              let day = selectedDay ?? timetable.days.first(where: { TimetableLogic.isToday($0) }) ?? timetable.days.first else {
-            return nil
-        }
-        let lessons = TimetableLogic.lessons(in: day)
-        guard !lessons.isEmpty else { return nil }
-        let statuses = TimetableLogic.statuses(for: lessons, in: day, timetable: timetable, now: Date())
-        let preferredIndex = lessons.indices.first {
-            if case .active = statuses[$0] { return true }
-            return false
-        } ?? lessons.indices.first {
-            if case .next = statuses[$0] { return true }
-            return false
-        } ?? 0
-        return SelectedLesson(day: day, atom: lessons[preferredIndex], timetable: timetable)
-    }
-
     @ViewBuilder
     private func content(now: Date) -> some View {
-        let timetable = weeks[weekOffset]
-        let days = timetable?.days ?? []
+        // Resolved once per minute tick and passed down, so rows don't each resolve it.
+        let selectedID = duoSplit.isActive ? resolvedLesson(now: now)?.id : nil
 
-        if timetable == nil && !loadedWeeks.contains(weekOffset) {
-            TimetableSkeleton()
-        } else if days.isEmpty && failedWeeks.contains(weekOffset) {
-            ContentUnavailableView {
-                Label("Rozvrh se nepodařilo načíst", systemImage: "exclamationmark.triangle")
-            } actions: {
-                Button("Zkusit znovu") {
-                    failedWeeks.remove(weekOffset)
-                    loadedWeeks.remove(weekOffset)
-                    Task { await loadTimetable(offset: weekOffset) }
+        if mode == .permanent {
+            let timetable = store.permanent.value
+            loadingStates(
+                of: timetable,
+                showsSkeleton: timetable == nil && store.permanent.isLoading,
+                failed: timetable == nil && store.permanent.loadFailed,
+                failureTitle: "Stálý rozvrh se nepodařilo načíst",
+                emptyTitle: "Žádný stálý rozvrh",
+                emptyImage: "tablecells",
+                reload: { await store.permanent.load() }
+            ) { days in
+                lessonList(days: days, timetable: timetable, now: nil, selectedID: selectedID) {
+                    await store.permanent.load()
                 }
             }
-        } else if days.isEmpty {
-            ContentUnavailableView("Žádný rozvrh", systemImage: "calendar")
-                .refreshable { await loadTimetable(offset: weekOffset) }
         } else {
-            switch mode {
-            case .day:
-                dayList(days: days, timetable: timetable, now: now)
-            case .week:
-                weekList(days: days, timetable: timetable, now: now)
-            case .calendar:
-                calendarView(days: days, timetable: timetable, now: now)
+            let timetable = store.weeks[weekOffset]
+            loadingStates(
+                of: timetable,
+                showsSkeleton: store.isLoadingFirstTime(week: weekOffset),
+                failed: store.failedWeeks.contains(weekOffset),
+                failureTitle: "Rozvrh se nepodařilo načíst",
+                emptyTitle: "Žádný rozvrh",
+                emptyImage: "calendar",
+                reload: { await store.retryWeek(weekOffset) }
+            ) { days in
+                if mode == .week {
+                    lessonList(days: days, timetable: timetable, now: now, selectedID: selectedID) {
+                        await store.fetchWeek(weekOffset)
+                    }
+                } else if mode == .calendar {
+                    calendarView(days: days, timetable: timetable, now: now, selectedID: selectedID)
+                } else {
+                    dayList(days: days, timetable: timetable, now: now, selectedID: selectedID)
+                }
+            }
+        }
+    }
+
+    /// Skeleton during the first load, an error with a retry button, an empty state, or the days.
+    @ViewBuilder
+    private func loadingStates<Days: View>(
+        of timetable: TimetableResponse?,
+        showsSkeleton: Bool,
+        failed: Bool,
+        failureTitle: LocalizedStringKey,
+        emptyTitle: LocalizedStringKey,
+        emptyImage: String,
+        reload: @escaping () async -> Void,
+        @ViewBuilder days content: ([Day]) -> Days
+    ) -> some View {
+        let days = timetable?.days ?? []
+
+        if showsSkeleton {
+            TimetableSkeleton()
+        } else if days.isEmpty && failed {
+            ContentUnavailableView {
+                Label(failureTitle, systemImage: "exclamationmark.triangle")
+            } actions: {
+                Button("Zkusit znovu") { Task { await reload() } }
+            }
+        } else if days.isEmpty {
+            ContentUnavailableView(emptyTitle, systemImage: emptyImage)
+                .refreshable { await reload() }
+        } else {
+            content(days)
+        }
+    }
+
+    /// Every day as a list section: the week with live lesson states, or the permanent timetable
+    /// (`now` nil) with plain day headers.
+    private func lessonList(
+        days: [Day],
+        timetable: TimetableResponse?,
+        now: Date?,
+        selectedID: LessonSelection?,
+        refresh: @escaping () async -> Void
+    ) -> some View {
+        ScrollViewReader { proxy in
+            GroupedList {
+                ForEach(days) { day in
+                    let lessons = TimetableLogic.lessons(in: day)
+                    let statuses = now.map { TimetableLogic.statuses(for: lessons, in: day, timetable: timetable, now: $0) } ?? [:]
+                    Section {
+                        if lessons.isEmpty {
+                            Text("Volno")
+                                .foregroundStyle(.secondary)
+                                .bakiRow()
+                        }
+                        ForEach(TimetableLogic.lessonItems(from: lessons, in: day)) { item in
+                            let lesson = SelectedLesson(day: day, atom: item.atom, timetable: timetable)
+                            let status = statuses[item.index] ?? .none
+                            LessonLink(lesson: lesson, select: selectLesson) {
+                                LessonRow(atom: item.atom, timetable: timetable, status: status)
+                                    .contentShape(Rectangle())
+                            }
+                            .listRowBackground(LessonRow.background(isSelected: lesson.id == selectedID, isActive: status.isActive))
+                        }
+                    } header: {
+                        if now == nil {
+                            Text(day.weekdayName)
+                                .font(.headline)
+                                .foregroundStyle(.primary)
+                                .textCase(nil)
+                        } else {
+                            dayHeader(day)
+                        }
+                    }
+                    .id(day.id)
+                }
+            }
+            .groupedList()
+            .refreshable { await refresh() }
+            .onAppear {
+                if now != nil, let today = days.first(where: { TimetableLogic.isToday($0) }) {
+                    proxy.scrollTo(today.id, anchor: .top)
+                }
             }
         }
     }
 
     @ViewBuilder
-    private func dayList(days: [Day], timetable: TimetableResponse?, now: Date) -> some View {
-        let activeWeekday = days.contains { $0.dayOfWeek == selectedWeekday } ? selectedWeekday : days[0].dayOfWeek
+    private func dayList(days: [Day], timetable: TimetableResponse?, now: Date, selectedID: LessonSelection?) -> some View {
+        let activeWeekday = TimetableLogic.weekday(selectedWeekday, in: days)
         let currentWeekOffset = weekOffset
-        let version = weekVersions[weekOffset] ?? 0
+        let version = store.weekVersions[weekOffset] ?? 0
         let minuteBucket = Int(now.timeIntervalSinceReferenceDate / 60)
         // Keep ~8-lesson days clear of the large-title collapse dead zone where collapsing
         // the nav bar expands the viewport past contentSize and snaps scroll offset back.
@@ -384,16 +560,14 @@ struct TimetableScreen: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 0) {
                     ForEach(days, id: \.dayOfWeek) { day in
-                        let resolved = usesDuoSplit ? resolvedSelectedLesson : nil
                         EquatableDayPage(
                             dayID: day.id,
-                            weekOffset: weekOffset,
                             version: version,
                             minuteBucket: minuteBucket,
-                            usesDuoSplit: usesDuoSplit,
-                            selectedLessonID: resolved?.day.id == day.id ? resolved?.atom.id : nil
+                            usesDuoSplit: duoSplit.isActive,
+                            selectedLessonID: selectedID?.dayID == day.id ? selectedID?.atomID : nil
                         ) {
-                            dayCardColumn(day, timetable: timetable, now: now)
+                            dayCardColumn(day, timetable: timetable, now: now, selectedID: selectedID)
                                 .padding(.horizontal, 8)
                         }
                         .equatable()
@@ -416,7 +590,7 @@ struct TimetableScreen: View {
             }
             .contentMargins(.horizontal, 8, for: .scrollContent)
             .scrollTargetBehavior(.viewAligned(limitBehavior: .always))
-            .scrollPosition($dayScrollPosition)
+            .scrollPosition($pagerPosition)
             .frame(height: dayHeights[activeWeekday], alignment: .top)
             .duoClipHorizontalPager()
             .padding(.top, 8)
@@ -440,59 +614,50 @@ struct TimetableScreen: View {
                 expandedViewportHeight = geo.safeHeight
             }
         }
-        .refreshable { await loadTimetable(offset: weekOffset) }
-        .onAppear {
-            dayScrollPosition.scrollTo(id: activeWeekday)
-        }
-        .onChange(of: dayScrollPosition.viewID(type: Int.self)) { _, newValue in
-            if let newValue, newValue != selectedWeekday {
-                selectedWeekday = newValue
-            }
-        }
-        .onChange(of: selectedWeekday) { _, newValue in
-            let target = days.contains { $0.dayOfWeek == newValue } ? newValue : days[0].dayOfWeek
-            if dayScrollPosition.viewID(type: Int.self) != target {
-                withAnimation {
-                    dayScrollPosition.scrollTo(id: target)
-                }
-            }
-        }
-        .onChange(of: weekOffset) { _, newOffset in
-            let nextDays = weeks[newOffset]?.days ?? days
-            let target = nextDays.contains { $0.dayOfWeek == selectedWeekday }
-                ? selectedWeekday
-                : (nextDays.first?.dayOfWeek ?? selectedWeekday)
-            dayScrollPosition.scrollTo(id: target)
-        }
+        .refreshable { await store.fetchWeek(weekOffset) }
+        .modifier(dayPagerSync(days: days))
     }
 
-    private func dayCardColumn(_ day: Day, timetable: TimetableResponse?, now: Date) -> some View {
+    private func dayCardColumn(_ day: Day, timetable: TimetableResponse?, now: Date, selectedID: LessonSelection?) -> some View {
         let lessons = TimetableLogic.lessons(in: day)
         let statuses = TimetableLogic.statuses(for: lessons, in: day, timetable: timetable, now: now)
+        let items = TimetableLogic.lessonItems(from: lessons, in: day)
 
         return VStack(alignment: .leading, spacing: 8) {
             dayHeader(day)
-                .padding(.horizontal, 16)
+                .padding(.horizontal, BakiRowStyle.horizontalInset)
 
             VStack(spacing: 0) {
                 if lessons.isEmpty {
                     Text("Volno")
                         .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
+                        .bakiRow()
+                        .padding(.horizontal, BakiRowStyle.horizontalInset)
+                        .padding(.vertical, BakiRowStyle.listVerticalInset)
                 } else {
-                    let items = TimetableLogic.lessonItems(from: lessons, in: day)
                     ForEach(items) { item in
-                        dayCardLessonRow(
-                            for: item.atom,
-                            in: day,
-                            timetable: timetable,
-                            status: statuses[item.index] ?? .none
-                        )
+                        let lesson = SelectedLesson(day: day, atom: item.atom, timetable: timetable)
+                        let status = statuses[item.index] ?? .none
+                        LessonLink(lesson: lesson, select: selectLesson) {
+                            HStack(spacing: 8) {
+                                LessonRow(atom: item.atom, timetable: timetable, status: status)
+                                if !duoSplit.isActive {
+                                    Image(systemName: "chevron.right")
+                                        .font(.footnote.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .padding(.horizontal, BakiRowStyle.horizontalInset)
+                            .padding(.vertical, BakiRowStyle.listVerticalInset)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .background(LessonRow.background(isSelected: lesson.id == selectedID, isActive: status.isActive) ?? .clear)
+
                         if item.index < items.count - 1 {
                             Divider()
-                                .padding(.leading, 16)
+                                .padding(.horizontal, BakiRowStyle.horizontalInset)
                         }
                     }
                 }
@@ -504,184 +669,14 @@ struct TimetableScreen: View {
                 Text("Vyučování pro dnešek skončilo.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, BakiRowStyle.horizontalInset)
             }
         }
     }
 
-    @ViewBuilder
-    private func dayCardLessonRow(for atom: Atom, in day: Day, timetable: TimetableResponse?, status: LessonStatus) -> some View {
-        let subject = timetable?.subject(id: atom.subjectId)
-        let room = timetable?.room(id: atom.roomId)
-        let hour = timetable?.hour(id: atom.hourId)
-        let isActive: Bool = {
-            if case .active = status { return true }
-            return false
-        }()
-
-        if usesDuoSplit {
-            let candidate = SelectedLesson(day: day, atom: atom, timetable: timetable)
-            let isSelected = resolvedSelectedLesson == candidate
-
-            Button {
-                selectedLesson = candidate
-            } label: {
-                LessonRow(atom: atom, subject: subject, room: room, hour: hour, status: status)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .background(
-                isSelected
-                    ? Color.accentColor.opacity(0.14)
-                    : (isActive ? Color.green.opacity(0.18) : Color.clear)
-            )
-        } else {
-            NavigationLink {
-                LessonDetailView(
-                    atom: atom,
-                    day: day,
-                    subject: subject,
-                    teacher: timetable?.teacher(id: atom.teacherId),
-                    room: room,
-                    hour: hour
-                )
-            } label: {
-                HStack(spacing: 8) {
-                    LessonRow(atom: atom, subject: subject, room: room, hour: hour, status: status)
-                    Image(systemName: "chevron.right")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .background(isActive ? Color.green.opacity(0.18) : Color.clear)
-        }
-    }
-
-    private func goToToday() {
-        withAnimation {
-            weekOffset = TimetableLogic.todayWeekOffset
-            selectedWeekday = TimetableLogic.todayWeekday
-        }
-    }
-
-    private func weekList(days: [Day], timetable: TimetableResponse?, now: Date) -> some View {
-        return ScrollViewReader { proxy in
-            GroupedList {
-                ForEach(days) { day in
-                    let lessons = TimetableLogic.lessons(in: day)
-                    let statuses = TimetableLogic.statuses(for: lessons, in: day, timetable: timetable, now: now)
-                    Section {
-                        if lessons.isEmpty {
-                            Text("Volno")
-                                .foregroundStyle(.secondary)
-                                .id("\(day.date)|empty")
-                        }
-                        ForEach(TimetableLogic.lessonItems(from: lessons, in: day)) { item in
-                            lessonLink(for: item.atom, in: day, timetable: timetable, status: statuses[item.index] ?? .none)
-                        }
-                    } header: {
-                        dayHeader(day)
-                    }
-                    .id(day.id)
-                }
-            }
-            .groupedList()
-            .refreshable { await loadTimetable(offset: weekOffset) }
-            .onAppear {
-                if let today = days.first(where: { TimetableLogic.isToday($0) }) {
-                    proxy.scrollTo(today.id, anchor: .top)
-                }
-            }
-        }
-    }
-
-    private func changeWeek(by delta: Int) {
-        let target = weekOffset + delta
-        guard TimetableLogic.weekRange.contains(target) else { return }
-        withAnimation { weekOffset = target }
-    }
-
-    private func dayHeader(_ day: Day) -> some View {
-        let isToday = TimetableLogic.isToday(day)
-        let date = BakiDate.parse(day.date)
-
-        return HStack(spacing: 6) {
-            Text(dayName(for: day))
-                .font(.headline)
-                .foregroundStyle(.primary)
-            if let date {
-                Text(TimetableLogic.shortDateFormatter.string(from: date))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            if isToday {
-                Text("Dnes")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
-                    .background(Color.secondary.opacity(0.18), in: Capsule())
-            }
-            Spacer()
-        }
-        .textCase(nil)
-    }
-
-    @ViewBuilder
-    private func lessonLink(for atom: Atom, in day: Day, timetable: TimetableResponse?, status: LessonStatus) -> some View {
-        let subject = timetable?.subject(id: atom.subjectId)
-        let room = timetable?.room(id: atom.roomId)
-        let hour = timetable?.hour(id: atom.hourId)
-        let isActive: Bool = {
-            if case .active = status { return true }
-            return false
-        }()
-
-        if usesDuoSplit {
-            let candidate = SelectedLesson(day: day, atom: atom, timetable: timetable)
-            let isSelected = resolvedSelectedLesson == candidate
-
-            Button {
-                selectedLesson = candidate
-            } label: {
-                LessonRow(atom: atom, subject: subject, room: room, hour: hour, status: status)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .listRowBackground(
-                isSelected
-                    ? Color.accentColor.opacity(0.14)
-                    : (isActive ? Color.green.opacity(0.18) : nil)
-            )
-        } else {
-            NavigationLink {
-                LessonDetailView(
-                    atom: atom,
-                    day: day,
-                    subject: subject,
-                    teacher: timetable?.teacher(id: atom.teacherId),
-                    room: room,
-                    hour: hour
-                )
-            } label: {
-                LessonRow(atom: atom, subject: subject, room: room, hour: hour, status: status)
-            }
-            .listRowBackground(isActive ? Color.green.opacity(0.18) : nil)
-        }
-    }
-
-    private func calendarView(days: [Day], timetable: TimetableResponse?, now: Date) -> some View {
+    private func calendarView(days: [Day], timetable: TimetableResponse?, now: Date, selectedID: LessonSelection?) -> some View {
         let activeDay = days.first { $0.dayOfWeek == selectedWeekday } ?? days[0]
-        let activeWeekday = activeDay.dayOfWeek
-        let version = weekVersions[weekOffset] ?? 0
+        let version = store.weekVersions[weekOffset] ?? 0
         let minuteBucket = Int(now.timeIntervalSinceReferenceDate / 60)
         let headerAndSpacing: CGFloat = 30
         let activeTimelineHeight = TimetableCalendarLayout.timelineHeight(
@@ -697,17 +692,15 @@ struct TimetableScreen: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 0) {
                     ForEach(days, id: \.dayOfWeek) { day in
-                        let resolved = usesDuoSplit ? resolvedSelectedLesson : nil
                         EquatableDayPage(
                             dayID: day.id,
-                            weekOffset: weekOffset,
                             version: version,
                             minuteBucket: minuteBucket,
-                            usesDuoSplit: usesDuoSplit,
-                            selectedLessonID: resolved?.day.id == day.id ? resolved?.atom.id : nil,
+                            usesDuoSplit: duoSplit.isActive,
+                            selectedLessonID: selectedID?.dayID == day.id ? selectedID?.atomID : nil,
                             hourHeight: calendarHourHeight
                         ) {
-                            calendarDayColumn(day, timetable: timetable, now: now)
+                            calendarDayColumn(day, timetable: timetable, now: now, selectedID: selectedID)
                         }
                         .equatable()
                         .fixedSize(horizontal: false, vertical: true)
@@ -719,7 +712,7 @@ struct TimetableScreen: View {
                 .scrollTargetLayout()
             }
             .scrollTargetBehavior(.viewAligned(limitBehavior: .always))
-            .scrollPosition($calendarScrollPosition)
+            .scrollPosition($pagerPosition)
             .frame(height: pagerHeight, alignment: .top)
             .clipped()
             .duoClipHorizontalPager()
@@ -734,54 +727,25 @@ struct TimetableScreen: View {
                 calendarViewportHeight = newHeight
             }
         }
-        .refreshable { await loadTimetable(offset: weekOffset) }
-        .onAppear {
-            calendarScrollPosition.scrollTo(id: activeWeekday)
-        }
-        .onChange(of: calendarScrollPosition.viewID(type: Int.self)) { _, newValue in
-            if let newValue, newValue != selectedWeekday {
-                selectedWeekday = newValue
-            }
-        }
-        .onChange(of: selectedWeekday) { _, newValue in
-            let target = days.contains { $0.dayOfWeek == newValue } ? newValue : days[0].dayOfWeek
-            if calendarScrollPosition.viewID(type: Int.self) != target {
-                withAnimation {
-                    calendarScrollPosition.scrollTo(id: target)
-                }
-            }
-        }
-        .onChange(of: weekOffset) { _, newOffset in
-            let nextDays = weeks[newOffset]?.days ?? days
-            let target = nextDays.contains { $0.dayOfWeek == selectedWeekday }
-                ? selectedWeekday
-                : (nextDays.first?.dayOfWeek ?? selectedWeekday)
-            calendarScrollPosition.scrollTo(id: target)
-        }
+        .refreshable { await store.fetchWeek(weekOffset) }
+        .modifier(dayPagerSync(days: days))
     }
 
-    private func calendarDayColumn(_ day: Day, timetable: TimetableResponse?, now: Date) -> some View {
+    private func calendarDayColumn(_ day: Day, timetable: TimetableResponse?, now: Date, selectedID: LessonSelection?) -> some View {
         let isToday = TimetableLogic.isToday(day)
-        let parsedDate = BakiDate.parse(day.date)
-        let resolvedSelection = usesDuoSplit ? resolvedSelectedLesson : nil
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(dayName(for: day).uppercased())
+                Text(day.weekdayName.uppercased())
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(isToday ? .orange : .blue)
-                if let parsedDate {
-                    Text(TimetableLogic.shortDateFormatter.string(from: parsedDate))
+                if let date = day.shortDateText {
+                    Text(date)
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
                 if isToday {
-                    Text("Dnes")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(Color.orange.opacity(0.16), in: Capsule())
+                    TodayBadge(tint: .orange, backgroundOpacity: 0.16)
                 }
                 Spacer()
             }
@@ -791,115 +755,216 @@ struct TimetableScreen: View {
                 day: day,
                 timetable: timetable,
                 now: now,
-                selectedAtomID: resolvedSelection?.day.id == day.id ? resolvedSelection?.atom.id : nil,
-                liveHourHeightBinding: $calendarLiveHourHeight
+                selectedAtomID: selectedID?.dayID == day.id ? selectedID?.atomID : nil,
+                liveHourHeight: $calendarLiveHourHeight
             ) { event, blockView in
-                if usesDuoSplit {
-                    Button {
-                        selectedLesson = SelectedLesson(day: day, atom: event.atom, timetable: timetable)
-                    } label: {
-                        blockView
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    NavigationLink {
-                        LessonDetailView(
-                            atom: event.atom,
-                            day: day,
-                            subject: timetable?.subject(id: event.atom.subjectId),
-                            teacher: timetable?.teacher(id: event.atom.teacherId),
-                            room: timetable?.room(id: event.atom.roomId),
-                            hour: timetable?.hour(id: event.atom.hourId)
-                        )
-                    } label: {
-                        blockView
-                    }
-                    .buttonStyle(.plain)
+                LessonLink(lesson: SelectedLesson(day: day, atom: event.atom, timetable: timetable), select: selectLesson) {
+                    blockView
                 }
+                .buttonStyle(.plain)
             }
             .padding(.leading, 6)
             .padding(.trailing, 12)
         }
     }
 
-    private func loadTimetable(offset: Int) async {
-        let updatesCache = offset == TimetableLogic.todayWeekOffset
-        let date = offset == 0 ? nil : TimetableLogic.weekInterval(for: offset)?.start
-        do {
-            let response = try await BakiClient.shared.fetchTimetable(date: date, updatesCache: updatesCache)
-            guard !Task.isCancelled else { return }
-            weeks[offset] = response
-            weekVersions[offset, default: 0] += 1
-            failedWeeks.remove(offset)
-            loadedWeeks.insert(offset)
-        } catch is CancellationError {
-            return
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            return
-        } catch {
-            guard !Task.isCancelled else { return }
-            if weeks[offset] == nil {
-                failedWeeks.insert(offset)
+    private func dayHeader(_ day: Day) -> some View {
+        HStack(spacing: 6) {
+            Text(day.weekdayName)
+                .font(.headline)
+                .foregroundStyle(.primary)
+            if let date = day.shortDateText {
+                Text(date)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             }
-            loadedWeeks.insert(offset)
+            if TimetableLogic.isToday(day) {
+                TodayBadge()
+            }
+            Spacer()
+        }
+        .textCase(nil)
+    }
+
+    private func dayPagerSync(days: [Day]) -> DayPagerSync {
+        DayPagerSync(
+            position: $pagerPosition,
+            selectedWeekday: $selectedWeekday,
+            days: days,
+            weekOffset: weekOffset,
+            daysOfWeek: { store.weeks[$0]?.days }
+        )
+    }
+
+    private func goToToday() {
+        withAnimation {
+            weekOffset = TimetableLogic.todayWeekOffset
+            selectedWeekday = TimetableLogic.todayWeekday
         }
     }
 
-    private func dayName(for day: Day) -> String {
-        BakiDate.weekdayName(dayOfWeek: day.dayOfWeek, date: BakiDate.parse(day.date))
+    private func changeWeek(by delta: Int) {
+        let target = weekOffset + delta
+        guard TimetableLogic.weekRange.contains(target) else { return }
+        withAnimation { weekOffset = target }
+    }
+}
+
+/// Keeps a horizontal day pager and the selected weekday in step, in both directions, including
+/// when the week changes.
+private struct DayPagerSync: ViewModifier {
+    @Binding var position: ScrollPosition
+    @Binding var selectedWeekday: Int
+    let days: [Day]
+    let weekOffset: Int
+    let daysOfWeek: (Int) -> [Day]?
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                position.scrollTo(id: TimetableLogic.weekday(selectedWeekday, in: days))
+            }
+            .onChange(of: position.viewID(type: Int.self)) { _, newValue in
+                if let newValue, newValue != selectedWeekday {
+                    selectedWeekday = newValue
+                }
+            }
+            .onChange(of: selectedWeekday) { _, newValue in
+                let target = TimetableLogic.weekday(newValue, in: days)
+                if position.viewID(type: Int.self) != target {
+                    withAnimation {
+                        position.scrollTo(id: target)
+                    }
+                }
+            }
+            .onChange(of: weekOffset) { _, newOffset in
+                position.scrollTo(id: TimetableLogic.weekday(selectedWeekday, in: daysOfWeek(newOffset) ?? days))
+            }
+    }
+}
+
+/// Opens a lesson: in a Duo split (`select` set) it selects it for the detail pane, otherwise it
+/// pushes `LessonDetailView`.
+struct LessonLink<Label: View>: View {
+    let lesson: SelectedLesson
+    let select: ((LessonSelection) -> Void)?
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        if let select {
+            Button {
+                select(lesson.id)
+            } label: {
+                label()
+            }
+            .buttonStyle(.plain)
+        } else {
+            NavigationLink {
+                LessonDetailView(lesson: lesson)
+            } label: {
+                label()
+            }
+        }
     }
 }
 #endif
+
+/// The "Dnes" capsule next to today's date.
+struct TodayBadge: View {
+    /// Text and background color; nil for the neutral secondary style.
+    var tint: Color? = nil
+    var backgroundOpacity = 0.18
+
+    var body: some View {
+        Text("Dnes")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.secondary))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background((tint ?? .secondary).opacity(backgroundOpacity), in: Capsule())
+    }
+}
 
 struct LessonRow: View {
     let atom: Atom
     let subject: Subject?
     let room: Room?
+    var teacher: Teacher? = nil
     let hour: Hour?
     var status: LessonStatus = .none
 
     private var tint: Color {
         if atom.isCancelled { return .gray }
-        if case .active = status { return .green }
+        if status.isActive { return .green }
         if atom.change != nil { return .orange }
         return .blue
+    }
+
+    /// List row background: the Duo selection, else green for the running lesson.
+    static func background(isSelected: Bool, isActive: Bool) -> Color? {
+        if isSelected { return Color.accentColor.opacity(0.14) }
+        return isActive ? Color.green.opacity(0.18) : nil
     }
 
     var body: some View {
         HStack(spacing: 12) {
             Text(hour.map { $0.caption.isEmpty ? "–" : $0.caption } ?? "–")
-                .font(.headline.monospacedDigit())
-                .foregroundStyle(isActive ? Color.white : tint)
-                .frame(width: 36, height: 36)
+                .font(.title3.weight(.bold).monospacedDigit())
+                .foregroundStyle(status.isActive ? Color.white : tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .frame(width: 44, height: 44)
                 .background(
-                    isActive ? AnyShapeStyle(tint.gradient) : AnyShapeStyle(tint.opacity(0.18)),
-                    in: .rect(cornerRadius: 10, style: .continuous)
+                    status.isActive ? AnyShapeStyle(tint.gradient) : AnyShapeStyle(tint.opacity(0.18)),
+                    in: .rect(cornerRadius: 12, style: .continuous)
                 )
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: BakiRowStyle.lineSpacing) {
                 HStack(spacing: 6) {
                     Text(subject?.displayName ?? (atom.isCancelled ? "Odpadá" : "Hodina"))
                         .font(.headline)
                         .strikethrough(atom.isCancelled)
                         .foregroundStyle(atom.isCancelled ? .secondary : .primary)
                         .lineLimit(1)
+                    if let roomName = room?.displayName {
+                        Text(roomName)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                     Spacer(minLength: 4)
                     statusLabel
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
-                let details = [room?.displayName, timeRange].compactMap { $0 }
-                if !details.isEmpty {
-                    Text(details.joined(separator: " · "))
+                if let change = atom.change {
+                    Text(change.displayDescription)
+                        .font(.subheadline)
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                } else if let info = lessonInfo {
+                    Text(info)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                } else if let fullName = fullSubjectName {
+                    Text(fullName)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
 
-                if let change = atom.change {
-                    Text(change.displayDescription)
+                if let teacherName = teacher?.displayName, !teacherName.isEmpty {
+                    Text(teacherName)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(1)
+                } else if atom.change != nil, let info = lessonInfo {
+                    Text(info)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
 
                 if case .active(let progress, _) = status {
@@ -909,13 +974,17 @@ struct LessonRow: View {
                 }
             }
         }
-        .padding(.vertical, 2)
+        .bakiRow()
         .opacity(status == .past ? 0.5 : 1)
     }
 
-    private var isActive: Bool {
-        if case .active = status { return true }
-        return false
+    private var lessonInfo: String? {
+        [atom.theme, atom.notice].firstNonEmpty
+    }
+
+    private var fullSubjectName: String? {
+        guard let subject, let full = subject.name.nonEmptyTrimmed, full != subject.displayName else { return nil }
+        return full
     }
 
     @ViewBuilder
@@ -933,10 +1002,18 @@ struct LessonRow: View {
             EmptyView()
         }
     }
+}
 
-    private var timeRange: String? {
-        guard let hour, !hour.beginTime.isEmpty, !hour.endTime.isEmpty else { return nil }
-        return "\(hour.beginTime) – \(hour.endTime)"
+extension LessonRow {
+    init(atom: Atom, timetable: TimetableResponse?, status: LessonStatus = .none) {
+        self.init(
+            atom: atom,
+            subject: timetable?.subject(id: atom.subjectId),
+            room: timetable?.room(id: atom.roomId),
+            teacher: timetable?.teacher(id: atom.teacherId),
+            hour: timetable?.hour(id: atom.hourId),
+            status: status
+        )
     }
 }
 
@@ -956,15 +1033,20 @@ enum TimetableCalendarLayout {
     static let maxHourHeight: CGFloat = 168
     static let defaultHourHeight: Double = 88
     static let verticalInset: CGFloat = 8
+    /// `@AppStorage` key of the calendar's zoom (points per hour).
+    static let hourHeightKey = "timetable.calendarHourHeight"
 
     static func clampedHourHeight(_ value: CGFloat) -> CGFloat {
         min(maxHourHeight, max(minHourHeight, value))
     }
 
+    /// The hour height to draw: the live value while pinching, else the stored zoom.
+    static func hourHeight(live: CGFloat?, stored: Double) -> CGFloat {
+        clampedHourHeight(live ?? CGFloat(stored))
+    }
+
     static func timelineHeight(for day: Day, timetable: TimetableResponse?, hourHeight: CGFloat) -> CGFloat? {
-        let events = events(for: day, timetable: timetable)
-        guard !events.isEmpty else { return nil }
-        let bounds = bounds(for: events)
+        guard let bounds = bounds(for: events(for: day, timetable: timetable)) else { return nil }
         return CGFloat(bounds.endMinutes - bounds.startMinutes) / 60 * hourHeight + verticalInset * 2
     }
 
@@ -1042,33 +1124,26 @@ enum TimetableCalendarLayout {
         let startMinutes: Int
         let endMinutes: Int
 
-        var hourMarks: [Int] {
-            (0...24).filter { hour in
-                let minute = hour * 60
-                return minute >= startMinutes && minute <= endMinutes
-            }
-        }
-
-        var halfHourMarks: [Int] {
-            (0..<24).filter { hour in
-                let minute = hour * 60 + 30
-                return minute >= startMinutes && minute <= endMinutes
+        /// Minutes since midnight of the full hours, and with `halfHours` also the half hours,
+        /// that fall within the bounds.
+        func gridMinutes(halfHours: Bool) -> [Int] {
+            stride(from: 0, through: 24 * 60, by: 30).filter { minute in
+                (halfHours || minute % 60 == 0) && minute >= startMinutes && minute <= endMinutes
             }
         }
     }
 
-    static func bounds(for events: [TimetableCalendarEvent]) -> Bounds {
+    /// From the first lesson's start to the last lesson's end; nil for a day without lessons.
+    static func bounds(for events: [TimetableCalendarEvent]) -> Bounds? {
         guard let earliest = events.map(\.startMinutes).min(),
-              let latest = events.map(\.endMinutes).max() else {
-            return Bounds(startMinutes: 7 * 60, endMinutes: 16 * 60)
-        }
+              let latest = events.map(\.endMinutes).max() else { return nil }
         return Bounds(startMinutes: earliest, endMinutes: max(latest, earliest + 15))
     }
 
     static func tint(for atom: Atom, subject: Subject?, status: LessonStatus) -> Color {
         if atom.isCancelled { return .gray }
         if atom.change != nil { return .orange }
-        if case .active = status { return .green }
+        if status.isActive { return .green }
         let key = subject?.id.isEmpty == false
             ? (subject?.id ?? "")
             : (subject?.abbrev.isEmpty == false ? (subject?.abbrev ?? "") : atom.id)
@@ -1088,11 +1163,6 @@ struct TimetableCalendarBlockView: View {
     let tint: Color
     let blockHeight: CGFloat
     let isSelected: Bool
-
-    private var isActive: Bool {
-        if case .active = status { return true }
-        return false
-    }
 
     private var titleText: String {
         let abbrev = subject?.abbrev.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1227,7 +1297,7 @@ struct TimetableCalendarBlockView: View {
         }
         .clipShape(.rect(cornerRadius: 6, style: .continuous))
         .overlay {
-            if isSelected || isActive {
+            if isSelected || status.isActive {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .strokeBorder(isSelected ? Color.accentColor : tint, lineWidth: 1.5)
             }
@@ -1241,32 +1311,20 @@ struct TimetableCalendarDayView<BlockWrapper: View>: View {
     let timetable: TimetableResponse?
     let now: Date
     var selectedAtomID: String? = nil
-    var liveHourHeightBinding: Binding<CGFloat?>? = nil
+    /// The hour height while pinching; the screen owns it so it can size its pager to match.
+    @Binding var liveHourHeight: CGFloat?
     @ViewBuilder let blockWrapper: (TimetableCalendarEvent, TimetableCalendarBlockView) -> BlockWrapper
 
-    @AppStorage("timetable.calendarHourHeight") private var storedHourHeight: Double = TimetableCalendarLayout.defaultHourHeight
+    @AppStorage(TimetableCalendarLayout.hourHeightKey) private var storedHourHeight = TimetableCalendarLayout.defaultHourHeight
     @State private var pinchStartHourHeight: CGFloat?
-    @State private var localLiveHourHeight: CGFloat?
     @State private var suppressBlockTaps = false
     @State private var tapCooldownTask: Task<Void, Never>?
 
     private let gutterWidth: CGFloat = 36
     private var verticalInset: CGFloat { TimetableCalendarLayout.verticalInset }
 
-    private var activeLiveHourHeight: CGFloat? {
-        liveHourHeightBinding?.wrappedValue ?? localLiveHourHeight
-    }
-
-    private func setLiveHourHeight(_ value: CGFloat?) {
-        if let liveHourHeightBinding {
-            liveHourHeightBinding.wrappedValue = value
-        } else {
-            localLiveHourHeight = value
-        }
-    }
-
     private var hourHeight: CGFloat {
-        TimetableCalendarLayout.clampedHourHeight(activeLiveHourHeight ?? CGFloat(storedHourHeight))
+        TimetableCalendarLayout.hourHeight(live: liveHourHeight, stored: storedHourHeight)
     }
 
     private var magnifyGesture: some Gesture {
@@ -1281,11 +1339,11 @@ struct TimetableCalendarDayView<BlockWrapper: View>: View {
                 if pinchStartHourHeight == nil {
                     pinchStartHourHeight = base
                 }
-                setLiveHourHeight(TimetableCalendarLayout.clampedHourHeight(base * value.magnification))
+                liveHourHeight = TimetableCalendarLayout.clampedHourHeight(base * value.magnification)
             }
             .onEnded { _ in
-                storedHourHeight = Double(TimetableCalendarLayout.clampedHourHeight(activeLiveHourHeight ?? hourHeight))
-                setLiveHourHeight(nil)
+                storedHourHeight = Double(TimetableCalendarLayout.clampedHourHeight(liveHourHeight ?? hourHeight))
+                liveHourHeight = nil
                 pinchStartHourHeight = nil
                 tapCooldownTask?.cancel()
                 tapCooldownTask = Task {
@@ -1297,201 +1355,142 @@ struct TimetableCalendarDayView<BlockWrapper: View>: View {
     }
 
     var body: some View {
-        let lessons = TimetableLogic.lessons(in: day)
-        let statuses = TimetableLogic.statuses(for: lessons, in: day, timetable: timetable, now: now)
         let events = TimetableCalendarLayout.events(for: day, timetable: timetable)
 
-        if events.isEmpty {
+        if let bounds = TimetableCalendarLayout.bounds(for: events) {
+            timeline(events: events, bounds: bounds)
+        } else {
             Text("Volno")
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
                 .background(Color.secondary.opacity(0.12), in: .rect(cornerRadius: 16, style: .continuous))
-        } else {
-            let bounds = TimetableCalendarLayout.bounds(for: events)
-            let startMinutes = bounds.startMinutes
-            let endMinutes = bounds.endMinutes
-            let timelineHeight = CGFloat(endMinutes - startMinutes) / 60 * hourHeight
-            let hourMarks = bounds.hourMarks
-            let halfHourMarks = bounds.halfHourMarks
-            let yForMinute: (Int) -> CGFloat = { minute in
-                CGFloat(minute - startMinutes) / 60 * hourHeight
-            }
+        }
+    }
 
-            let nowComponents = Calendar.current.dateComponents([.hour, .minute], from: now)
-            let nowMinutes = (nowComponents.hour ?? 0) * 60 + (nowComponents.minute ?? 0)
-            let showNowLine = TimetableLogic.isToday(day) && nowMinutes >= startMinutes && nowMinutes <= endMinutes
-            let nowY = yForMinute(nowMinutes)
-            let nowText = String(format: "%d:%02d", nowComponents.hour ?? 0, nowComponents.minute ?? 0)
-            let showHalfHours = hourHeight >= 136
+    private func timeline(events: [TimetableCalendarEvent], bounds: TimetableCalendarLayout.Bounds) -> some View {
+        let lessons = TimetableLogic.lessons(in: day)
+        let statuses = TimetableLogic.statuses(for: lessons, in: day, timetable: timetable, now: now)
+        let startMinutes = bounds.startMinutes
+        let timelineHeight = CGFloat(bounds.endMinutes - startMinutes) / 60 * hourHeight
+        let gridMinutes = bounds.gridMinutes(halfHours: hourHeight >= 136)
+        let yForMinute: (Int) -> CGFloat = { minute in
+            CGFloat(minute - startMinutes) / 60 * hourHeight
+        }
 
-            HStack(alignment: .top, spacing: 5) {
-                ZStack(alignment: .topTrailing) {
-                    Color.clear
+        let nowComponents = Calendar.current.dateComponents([.hour, .minute], from: now)
+        let nowMinutes = (nowComponents.hour ?? 0) * 60 + (nowComponents.minute ?? 0)
+        let showNowLine = TimetableLogic.isToday(day) && nowMinutes >= startMinutes && nowMinutes <= bounds.endMinutes
+        let nowY = yForMinute(nowMinutes)
+        let nowText = String(format: "%d:%02d", nowComponents.hour ?? 0, nowComponents.minute ?? 0)
 
-                    ForEach(hourMarks, id: \.self) { hour in
-                        let y = yForMinute(hour * 60)
-                        let tooCloseToNow = showNowLine && abs(y - nowY) < 14
-                        if !tooCloseToNow {
-                            Text("\(hour):00")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                                .frame(width: gutterWidth, height: 14, alignment: .trailing)
-                                .offset(y: verticalInset + y - 7)
-                        }
-                    }
+        return HStack(alignment: .top, spacing: 5) {
+            // Time gutter: full (and when zoomed in, half) hours, hidden next to the current time.
+            ZStack(alignment: .topTrailing) {
+                Color.clear
 
-                    if showHalfHours {
-                        ForEach(halfHourMarks, id: \.self) { hour in
-                            let y = yForMinute(hour * 60 + 30)
-                            let tooCloseToNow = showNowLine && abs(y - nowY) < 14
-                            if !tooCloseToNow {
-                                Text("\(hour):30")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary.opacity(0.75))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.8)
-                                    .frame(width: gutterWidth, height: 14, alignment: .trailing)
-                                    .offset(y: verticalInset + y - 7)
-                            }
-                        }
-                    }
-
-                    if showNowLine {
-                        Text(nowText)
-                            .font(.caption2.weight(.bold).monospacedDigit())
-                            .foregroundStyle(.blue)
+                ForEach(gridMinutes, id: \.self) { minute in
+                    let y = yForMinute(minute)
+                    let isHalfHour = minute % 60 != 0
+                    if !(showNowLine && abs(y - nowY) < 14) {
+                        Text("\(minute / 60):\(isHalfHour ? "30" : "00")")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary.opacity(isHalfHour ? 0.75 : 1))
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                             .frame(width: gutterWidth, height: 14, alignment: .trailing)
-                            .offset(y: verticalInset + nowY - 7)
+                            .offset(y: verticalInset + y - 7)
                     }
                 }
-                .frame(width: gutterWidth, height: timelineHeight + verticalInset * 2, alignment: .topTrailing)
 
-                GeometryReader { proxy in
-                    let trackWidth = max(0, proxy.size.width)
+                if showNowLine {
+                    Text(nowText)
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(.blue)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(width: gutterWidth, height: 14, alignment: .trailing)
+                        .offset(y: verticalInset + nowY - 7)
+                }
+            }
+            .frame(width: gutterWidth, height: timelineHeight + verticalInset * 2, alignment: .topTrailing)
 
-                    ZStack(alignment: .topLeading) {
-                        Color.clear
+            GeometryReader { proxy in
+                let trackWidth = max(0, proxy.size.width)
 
-                        ForEach(hourMarks, id: \.self) { hour in
-                            let y = verticalInset + yForMinute(hour * 60)
+                ZStack(alignment: .topLeading) {
+                    Color.clear
+
+                    ForEach(gridMinutes, id: \.self) { minute in
+                        let isHalfHour = minute % 60 != 0
+                        let lineHeight: CGFloat = isHalfHour ? 0.5 : 0.75
+                        Rectangle()
+                            .fill(Color.primary.opacity(isHalfHour ? 0.13 : 0.25))
+                            .frame(width: trackWidth, height: lineHeight)
+                            .offset(y: verticalInset + yForMinute(minute) - lineHeight / 2)
+                    }
+                    .zIndex(0)
+
+                    ForEach(events) { event in
+                        let y = verticalInset + yForMinute(event.startMinutes)
+                        let height = max(22, CGFloat(event.endMinutes - event.startMinutes) / 60 * hourHeight)
+                        let colCount = CGFloat(max(1, event.columnCount))
+                        let gap: CGFloat = 1.5
+                        let colWidth = max(24, (trackWidth - gap * (colCount - 1)) / colCount)
+                        let x = CGFloat(event.column) * (colWidth + gap)
+
+                        let subject = timetable?.subject(id: event.atom.subjectId)
+                        let status = statuses[event.index] ?? .none
+
+                        let blockView = TimetableCalendarBlockView(
+                            event: event,
+                            subject: subject,
+                            teacher: timetable?.teacher(id: event.atom.teacherId),
+                            room: timetable?.room(id: event.atom.roomId),
+                            status: status,
+                            tint: TimetableCalendarLayout.tint(for: event.atom, subject: subject, status: status),
+                            blockHeight: height,
+                            isSelected: selectedAtomID == event.atom.id
+                        )
+
+                        blockWrapper(event, blockView)
+                            .allowsHitTesting(!suppressBlockTaps)
+                            .frame(width: colWidth, height: height)
+                            .offset(x: x, y: y)
+                            .zIndex(1)
+                    }
+
+                    if showNowLine {
+                        HStack(spacing: 0) {
+                            Circle()
+                                .fill(Color.blue)
+                                .frame(width: 8, height: 8)
+                                .offset(x: -4)
                             Rectangle()
-                                .fill(Color.primary.opacity(0.25))
-                                .frame(width: trackWidth, height: 0.75)
-                                .offset(y: y - 0.375)
+                                .fill(Color.blue)
+                                .frame(height: 1.5)
                         }
-                        .zIndex(0)
-
-                        if showHalfHours {
-                            ForEach(halfHourMarks, id: \.self) { hour in
-                                let y = verticalInset + yForMinute(hour * 60 + 30)
-                                Rectangle()
-                                    .fill(Color.primary.opacity(0.13))
-                                    .frame(width: trackWidth, height: 0.5)
-                                    .offset(y: y - 0.25)
-                            }
-                            .zIndex(0)
-                        }
-
-                        ForEach(events) { event in
-                            let y = verticalInset + yForMinute(event.startMinutes)
-                            let height = max(22, CGFloat(event.endMinutes - event.startMinutes) / 60 * hourHeight)
-                            let colCount = CGFloat(max(1, event.columnCount))
-                            let gap: CGFloat = 1.5
-                            let colWidth = max(24, (trackWidth - gap * (colCount - 1)) / colCount)
-                            let x = CGFloat(event.column) * (colWidth + gap)
-
-                            let subject = timetable?.subject(id: event.atom.subjectId)
-                            let teacher = timetable?.teacher(id: event.atom.teacherId)
-                            let room = timetable?.room(id: event.atom.roomId)
-                            let status = statuses[event.index] ?? .none
-                            let tint = TimetableCalendarLayout.tint(for: event.atom, subject: subject, status: status)
-
-                            let blockView = TimetableCalendarBlockView(
-                                event: event,
-                                subject: subject,
-                                teacher: teacher,
-                                room: room,
-                                status: status,
-                                tint: tint,
-                                blockHeight: height,
-                                isSelected: selectedAtomID == event.atom.id
-                            )
-
-                            blockWrapper(event, blockView)
-                                .allowsHitTesting(!suppressBlockTaps)
-                                .frame(width: colWidth, height: height)
-                                .offset(x: x, y: y)
-                                .zIndex(1)
-                        }
-
-                        if showNowLine {
-                            HStack(spacing: 0) {
-                                Circle()
-                                    .fill(Color.blue)
-                                    .frame(width: 8, height: 8)
-                                    .offset(x: -4)
-                                Rectangle()
-                                    .fill(Color.blue)
-                                    .frame(height: 1.5)
-                            }
-                            .frame(width: trackWidth)
-                            .offset(y: verticalInset + nowY - 4)
-                            .zIndex(10)
-                            .allowsHitTesting(false)
-                        }
+                        .frame(width: trackWidth)
+                        .offset(y: verticalInset + nowY - 4)
+                        .zIndex(10)
+                        .allowsHitTesting(false)
                     }
-                    .frame(width: trackWidth, height: timelineHeight + verticalInset * 2, alignment: .topLeading)
                 }
-                .zIndex(1)
-                .frame(height: timelineHeight + verticalInset * 2)
+                .frame(width: trackWidth, height: timelineHeight + verticalInset * 2, alignment: .topLeading)
             }
-            .contentShape(Rectangle())
-            .highPriorityGesture(magnifyGesture)
-            .onDisappear {
-                tapCooldownTask?.cancel()
-            }
+            .zIndex(1)
+            .frame(height: timelineHeight + verticalInset * 2)
+        }
+        .contentShape(Rectangle())
+        .highPriorityGesture(magnifyGesture)
+        .onDisappear {
+            tapCooldownTask?.cancel()
         }
     }
 }
 
-#if os(iOS)
-struct TimetableSkeleton: View {
-    var body: some View {
-        GroupedList {
-            ForEach(["Pondělí", "Úterý", "Středa"], id: \.self) { day in
-                Section {
-                    ForEach(0..<3, id: \.self) { _ in
-                        HStack(spacing: 12) {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(Color.gray.opacity(0.2))
-                                .frame(width: 36, height: 36)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Matematika")
-                                    .font(.headline)
-                                Text("U12 · 08:00 – 08:45")
-                                    .font(.subheadline)
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    }
-                } header: {
-                    Text(day)
-                        .font(.headline)
-                        .textCase(nil)
-                }
-            }
-        }
-        .groupedList()
-        .skeletonPulse()
-    }
-}
-
+/// One lesson: a large lesson-number tile, any change, then its details, theme and note.
 struct LessonDetailView: View {
     let atom: Atom
     let day: Day
@@ -1501,19 +1500,28 @@ struct LessonDetailView: View {
     let hour: Hour?
     var isEmbeddedInSplit: Bool = false
 
+    init(lesson: SelectedLesson, isEmbeddedInSplit: Bool = false) {
+        let timetable = lesson.timetable
+        self.atom = lesson.atom
+        self.day = lesson.day
+        self.subject = timetable?.subject(id: lesson.atom.subjectId)
+        self.teacher = timetable?.teacher(id: lesson.atom.teacherId)
+        self.room = timetable?.room(id: lesson.atom.roomId)
+        self.hour = timetable?.hour(id: lesson.atom.hourId)
+        self.isEmbeddedInSplit = isEmbeddedInSplit
+    }
+
     private var subjectName: String {
-        let name = subject?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let abbrev = subject?.abbrev.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !name.isEmpty { return name }
-        if !abbrev.isEmpty { return abbrev }
-        return "Hodina"
+        subject?.fullName.nonEmptyTrimmed ?? "Hodina"
+    }
+
+    private var hourCaption: String {
+        hour.map { $0.caption.isEmpty ? "–" : $0.caption } ?? "–"
     }
 
     private var dayLine: String {
-        let date = BakiDate.parse(day.date)
-        let title = BakiDate.weekdayName(dayOfWeek: day.dayOfWeek, date: date)
-        guard date != nil else { return title }
-        return "\(title), \(BakiDate.formatCzechDate(day.date))"
+        guard BakiDate.parse(day.date) != nil else { return day.weekdayName }
+        return "\(day.weekdayName), \(BakiDate.formatCzechDate(day.date))"
     }
 
     private var timeRange: String? {
@@ -1527,11 +1535,30 @@ struct LessonDetailView: View {
     }
 
     var body: some View {
+        #if os(macOS)
+        MacDetailForm {
+            Section {
+                MacHero(title: subjectName, subtitle: timeRange) {
+                    MacTile(tint: tint) {
+                        VStack(spacing: 0) {
+                            Text(hourCaption)
+                                .font(.system(size: 42, weight: .bold, design: .rounded).monospacedDigit())
+                            Text("hodina")
+                                .font(.caption.weight(.semibold))
+                        }
+                    }
+                }
+            }
+
+            detailSections
+        }
+        .navigationTitle(subjectName)
+        #else
         GroupedList {
             Section {
                 VStack(spacing: 12) {
                     VStack(spacing: 0) {
-                        Text(hour.map { $0.caption.isEmpty ? "–" : $0.caption } ?? "–")
+                        Text(hourCaption)
                             .font(.system(size: 40, weight: .bold, design: .rounded).monospacedDigit())
                         Text("hodina")
                             .font(.caption.weight(.semibold))
@@ -1558,201 +1585,212 @@ struct LessonDetailView: View {
                 .listRowSeparator(.hidden)
             }
 
-            if let change = atom.change {
+            detailSections
+        }
+        .groupedList()
+        .duoDetailNavigationTitle(subjectName, isEmbeddedInSplit: isEmbeddedInSplit)
+        #endif
+    }
+
+    @ViewBuilder
+    private var detailSections: some View {
+        if let change = atom.change {
+            Section {
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(atom.isCancelled ? "Hodina odpadá" : change.displayTypeName)
+                            .font(.headline)
+                        if !change.displayDescription.isEmpty {
+                            Text(change.displayDescription)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+
+        Section("Podrobnosti") {
+            LabeledContent {
+                Text(dayLine)
+            } label: {
+                Label("Den", systemImage: "calendar")
+            }
+
+            if let timeRange {
+                LabeledContent {
+                    Text(timeRange)
+                } label: {
+                    Label("Čas", systemImage: "clock")
+                }
+            }
+
+            if let room = room?.displayName {
+                LabeledContent {
+                    Text(room)
+                } label: {
+                    Label("Místnost", systemImage: "mappin.and.ellipse")
+                }
+            }
+
+            if let teacher = teacher?.name {
+                LabeledContent {
+                    Text(teacher)
+                } label: {
+                    Label("Vyučující", systemImage: "person")
+                }
+            }
+        }
+
+        if let theme = atom.theme?.nonEmptyTrimmed {
+            Section("Téma") {
+                Text(theme)
+                    .textSelection(.enabled)
+            }
+        }
+
+        if let notice = atom.notice?.nonEmptyTrimmed {
+            Section("Poznámka") {
+                Text(notice)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+}
+
+#if os(iOS)
+struct TimetableSkeleton: View {
+    var body: some View {
+        GroupedList {
+            ForEach(["Pondělí", "Úterý", "Středa"], id: \.self) { day in
                 Section {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(atom.isCancelled ? "Hodina odpadá" : change.displayTypeName)
-                                .font(.headline)
-                            if !change.displayDescription.isEmpty {
-                                Text(change.displayDescription)
+                    ForEach(0..<3, id: \.self) { _ in
+                        HStack(spacing: 12) {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color.gray.opacity(0.2))
+                                .frame(width: 44, height: 44)
+                            VStack(alignment: .leading, spacing: BakiRowStyle.lineSpacing) {
+                                HStack(spacing: 6) {
+                                    Text("M")
+                                        .font(.headline)
+                                    Text("U12")
+                                        .font(.subheadline)
+                                }
+                                Text("Lineární rovnice a soustavy")
                                     .font(.subheadline)
-                                    .foregroundStyle(.secondary)
+                                Text("Mgr. Jan Novák")
+                                    .font(.footnote)
                             }
                         }
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
+                        .bakiRow()
                     }
-                }
-            }
-
-            Section("Podrobnosti") {
-                LabeledContent {
-                    Text(dayLine)
-                } label: {
-                    Label("Den", systemImage: "calendar")
-                }
-
-                if let timeRange {
-                    LabeledContent {
-                        Text(timeRange)
-                    } label: {
-                        Label("Čas", systemImage: "clock")
-                    }
-                }
-
-                if let room = room?.displayName {
-                    LabeledContent {
-                        Text(room)
-                    } label: {
-                        Label("Místnost", systemImage: "mappin.and.ellipse")
-                    }
-                }
-
-                if let teacher = teacher?.name {
-                    LabeledContent {
-                        Text(teacher)
-                    } label: {
-                        Label("Vyučující", systemImage: "person")
-                    }
-                }
-            }
-
-            if let theme = atom.theme?.trimmingCharacters(in: .whitespacesAndNewlines), !theme.isEmpty {
-                Section("Téma") {
-                    Text(theme)
-                        .textSelection(.enabled)
-                }
-            }
-
-            if let notice = atom.notice?.trimmingCharacters(in: .whitespacesAndNewlines), !notice.isEmpty {
-                Section("Poznámka") {
-                    Text(notice)
-                        .textSelection(.enabled)
+                } header: {
+                    Text(day)
+                        .font(.headline)
+                        .textCase(nil)
                 }
             }
         }
         .groupedList()
-        .duoDetailNavigationTitle(subjectName, isEmbeddedInSplit: isEmbeddedInSplit)
+        .skeletonPulse()
     }
 }
 
-@ToolbarContentBuilder
-private func standardTimetableToolbar(
-    showsTodayButton: Bool,
-    weekOffset: Int,
-    mode: Binding<TimetableScreen.Mode>,
-    goToToday: @escaping () -> Void,
-    changeWeek: @escaping (Int) -> Void
-) -> some ToolbarContent {
-    if showsTodayButton {
-        ToolbarItem(placement: .topBarTrailing) {
-            Button("Dnes") { goToToday() }
-        }
-        ToolbarSpacer(.fixed, placement: .topBarTrailing)
-    }
-    ToolbarItemGroup(placement: .topBarTrailing) {
-        Button("Předchozí týden", systemImage: "chevron.left") {
-            changeWeek(-1)
-        }
-        .disabled(weekOffset <= TimetableLogic.weekRange.lowerBound)
-        Button("Další týden", systemImage: "chevron.right") {
-            changeWeek(1)
-        }
-        .disabled(weekOffset >= TimetableLogic.weekRange.upperBound)
-    }
-    ToolbarSpacer(.fixed, placement: .topBarTrailing)
-    ToolbarItem(placement: .topBarTrailing) {
-        Menu {
-            Picker("Zobrazení", selection: mode) {
-                ForEach(TimetableScreen.Mode.allCases) { mode in
-                    Label(mode.rawValue, systemImage: mode.systemImage).tag(mode)
-                }
-            }
-        } label: {
-            Label("Zobrazení", systemImage: mode.wrappedValue.systemImage)
-        }
-    }
-}
-
-private struct TimetableToolbarModifier: ViewModifier {
+/// Week arrows, "Dnes" and the view menu. On iPhone Duo's vertical bar the items get visibility
+/// priorities and no spacers, and "Dnes" shows as an icon.
+private struct TimetableToolbar: ViewModifier {
     let showsTodayButton: Bool
     let weekOffset: Int
-    @Binding var mode: TimetableScreen.Mode
+    @Binding var mode: TimetableMode
     let goToToday: () -> Void
     let changeWeek: (Int) -> Void
 
     func body(content: Content) -> some View {
         if #available(iOS 27.1, *) {
-            TimetableToolbar27_1(
-                showsTodayButton: showsTodayButton,
-                weekOffset: weekOffset,
-                mode: $mode,
-                goToToday: goToToday,
-                changeWeek: changeWeek,
-                content: content
-            )
+            VerticalBarReader { isVerticalBar in
+                content.toolbar { items(isVerticalBar: isVerticalBar) }
+            }
         } else {
-            content.toolbar {
-                standardTimetableToolbar(
-                    showsTodayButton: showsTodayButton,
-                    weekOffset: weekOffset,
-                    mode: $mode,
-                    goToToday: goToToday,
-                    changeWeek: changeWeek
-                )
+            content.toolbar { items(isVerticalBar: false) }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private func items(isVerticalBar: Bool) -> some ToolbarContent {
+        if mode != .permanent {
+            if showsTodayButton {
+                ToolbarItem(placement: .topBarTrailing) {
+                    if isVerticalBar {
+                        Button("Dnes", systemImage: "arrow.uturn.backward", action: goToToday)
+                    } else {
+                        Button("Dnes", action: goToToday)
+                    }
+                }
+                .verticalBarPriority(high: false, isVerticalBar)
+                if !isVerticalBar {
+                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
+                }
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("Předchozí týden", systemImage: "chevron.left") {
+                    changeWeek(-1)
+                }
+                .disabled(weekOffset <= TimetableLogic.weekRange.lowerBound)
+                Button("Další týden", systemImage: "chevron.right") {
+                    changeWeek(1)
+                }
+                .disabled(weekOffset >= TimetableLogic.weekRange.upperBound)
+            }
+            .verticalBarPriority(high: true, isVerticalBar)
+            if !isVerticalBar {
+                ToolbarSpacer(.fixed, placement: .topBarTrailing)
             }
         }
+        ToolbarItem(placement: .topBarTrailing) {
+            Menu {
+                Picker("Zobrazení", selection: $mode) {
+                    ForEach(TimetableMode.allCases) { mode in
+                        Label(mode.rawValue, systemImage: mode.systemImage).tag(mode)
+                    }
+                }
+            } label: {
+                Label("Zobrazení", systemImage: mode.systemImage)
+            }
+        }
+        .verticalBarPriority(high: true, isVerticalBar)
     }
 }
 
+/// Tells its content whether the toolbar is iPhone Duo's vertical bar.
 @available(iOS 27.1, *)
-private struct TimetableToolbar27_1<BaseContent: View>: View {
-    let showsTodayButton: Bool
-    let weekOffset: Int
-    @Binding var mode: TimetableScreen.Mode
-    let goToToday: () -> Void
-    let changeWeek: (Int) -> Void
-    let content: BaseContent
-
+private struct VerticalBarReader<Content: View>: View {
     @Environment(\.toolbarVerticalEdge) private var toolbarVerticalEdge
+    @ViewBuilder let content: (Bool) -> Content
 
     var body: some View {
-        if toolbarVerticalEdge != nil {
-            content.toolbar {
-                if showsTodayButton {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Dnes", systemImage: "arrow.uturn.backward") {
-                            goToToday()
-                        }
-                    }
-                    .visibilityPriority(.low)
+        content(toolbarVerticalEdge != nil)
+    }
+}
+
+private extension ToolbarContent {
+    /// High or low visibility priority on iPhone Duo's vertical bar; unchanged elsewhere.
+    @ToolbarContentBuilder
+    func verticalBarPriority(high: Bool, _ isVerticalBar: Bool) -> some ToolbarContent {
+        if #available(iOS 27.1, *) {
+            if isVerticalBar {
+                if high {
+                    visibilityPriority(.high)
+                } else {
+                    visibilityPriority(.low)
                 }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button("Předchozí týden", systemImage: "chevron.left") {
-                        changeWeek(-1)
-                    }
-                    .disabled(weekOffset <= TimetableLogic.weekRange.lowerBound)
-                    Button("Další týden", systemImage: "chevron.right") {
-                        changeWeek(1)
-                    }
-                    .disabled(weekOffset >= TimetableLogic.weekRange.upperBound)
-                }
-                .visibilityPriority(.high)
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Picker("Zobrazení", selection: $mode) {
-                            ForEach(TimetableScreen.Mode.allCases) { mode in
-                                Label(mode.rawValue, systemImage: mode.systemImage).tag(mode)
-                            }
-                        }
-                    } label: {
-                        Label("Zobrazení", systemImage: mode.systemImage)
-                    }
-                }
-                .visibilityPriority(.high)
+            } else {
+                self
             }
         } else {
-            content.toolbar {
-                standardTimetableToolbar(
-                    showsTodayButton: showsTodayButton,
-                    weekOffset: weekOffset,
-                    mode: $mode,
-                    goToToday: goToToday,
-                    changeWeek: changeWeek
-                )
-            }
+            self
         }
     }
 }
@@ -1760,8 +1798,8 @@ private struct TimetableToolbar27_1<BaseContent: View>: View {
 /// Prevents all 5 day cards from re-evaluating their bodies when unrelated state
 /// (such as `selectedWeekday` or toolbar `showsTodayButton`) changes mid-swipe.
 private struct EquatableDayPage<Content: View>: View, Equatable {
+    /// The day's date, so it also tells weeks apart.
     let dayID: String
-    let weekOffset: Int
     let version: Int
     let minuteBucket: Int
     let usesDuoSplit: Bool
@@ -1771,7 +1809,6 @@ private struct EquatableDayPage<Content: View>: View, Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.dayID == rhs.dayID
-            && lhs.weekOffset == rhs.weekOffset
             && lhs.version == rhs.version
             && lhs.minuteBucket == rhs.minuteBucket
             && lhs.usesDuoSplit == rhs.usesDuoSplit

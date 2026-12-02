@@ -12,9 +12,9 @@ final class MacDetailModel {
     /// Changes with every selection so the detail column starts a fresh navigation stack.
     var token = UUID()
 
-    func show(id: String, content: AnyView) {
+    func show(id: String, content: some View) {
         selectedID = id
-        self.content = content
+        self.content = AnyView(content)
         token = UUID()
     }
 
@@ -22,6 +22,65 @@ final class MacDetailModel {
         selectedID = nil
         content = nil
         token = UUID()
+    }
+}
+
+extension View {
+    /// Shows the list column's selected item in the detail column.
+    ///
+    /// `detail` builds the detail for a selected ID, or returns nil when no item has that ID. The detail
+    /// follows `selection`, and is rebuilt whenever `reloadTrigger` changes (e.g. a store's `version`
+    /// after a reload). When nothing is selected after a reload, or the selected item is gone, the
+    /// selection moves to `selectAfterReload` (nil clears the detail).
+    ///
+    /// Use it instead of calling `MacDetailModel.show`/`reset` by hand:
+    /// ```
+    /// .macDetail(selection: $selection, reloadTrigger: store.version) { id in
+    ///     items.first { $0.id == id }.map { ItemDetail(item: $0) }
+    /// }
+    /// ```
+    func macDetail<Detail: View>(
+        selection: Binding<String?>,
+        reloadTrigger: some Equatable,
+        selectAfterReload: String? = nil,
+        detail: @escaping (String) -> Detail?
+    ) -> some View {
+        modifier(MacDetailSync(
+            selection: selection,
+            reloadTrigger: reloadTrigger,
+            fallbackID: selectAfterReload,
+            detail: detail
+        ))
+    }
+}
+
+private struct MacDetailSync<Detail: View, Trigger: Equatable>: ViewModifier {
+    @Environment(MacDetailModel.self) private var model
+    @Binding var selection: String?
+    let reloadTrigger: Trigger
+    let fallbackID: String?
+    let detail: (String) -> Detail?
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: selection) { showSelection() }
+            .onChange(of: reloadTrigger) {
+                if let id = selection, detail(id) != nil {
+                    // Rebuild the detail with the reloaded item.
+                    showSelection()
+                } else {
+                    // Nothing or a vanished item is selected; the change above updates the detail.
+                    selection = fallbackID
+                }
+            }
+    }
+
+    private func showSelection() {
+        guard let id = selection, let view = detail(id) else {
+            model.reset()
+            return
+        }
+        model.show(id: id, content: view)
     }
 }
 
@@ -56,10 +115,10 @@ struct MacDetailPane: View {
 // MARK: - List column header
 
 /// Large title, optional subtitle and a row of controls, pinned above a list.
-struct MacScreenHeader<Controls: View>: View {
+private struct MacScreenHeader<Controls: View>: View {
     let title: String
-    var subtitle: String?
-    @ViewBuilder var controls: Controls
+    let subtitle: String?
+    @ViewBuilder let controls: Controls
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -81,20 +140,25 @@ struct MacScreenHeader<Controls: View>: View {
     }
 }
 
-extension MacScreenHeader where Controls == EmptyView {
-    init(title: String, subtitle: String? = nil) {
-        self.init(title: title, subtitle: subtitle) { EmptyView() }
-    }
-}
-
 extension View {
-    /// Pins a screen header above a scrolling list, with the list fading softly under it. The
-    /// window's own title is hidden because the header already shows it.
-    func macScreen<Header: View>(title: String, @ViewBuilder header: () -> Header) -> some View {
+    /// Pins a `MacScreenHeader` with the title, subtitle and controls above a scrolling list, with
+    /// the list fading softly under it. The window's own title is hidden because the header already
+    /// shows it.
+    func macScreen<Controls: View>(
+        title: String,
+        subtitle: String? = nil,
+        @ViewBuilder controls: () -> Controls
+    ) -> some View {
         // safeAreaBar keeps the header readable: the list blurs and fades under it.
-        safeAreaBar(edge: .top, spacing: 0) { header() }
-            .navigationTitle(title)
-            .toolbar(removing: .title)
+        safeAreaBar(edge: .top, spacing: 0) {
+            MacScreenHeader(title: title, subtitle: subtitle, controls: controls)
+        }
+        .navigationTitle(title)
+        .toolbar(removing: .title)
+    }
+
+    func macScreen(title: String, subtitle: String? = nil) -> some View {
+        macScreen(title: title, subtitle: subtitle) { EmptyView() }
     }
 
     /// Inset list for the list column, with a neutral (not saturated blue) selection.

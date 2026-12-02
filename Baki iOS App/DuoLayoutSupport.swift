@@ -31,6 +31,22 @@ struct DuoEnvironment {
     }
 }
 
+/// Whether the current view shows a two-pane Duo split: on iPhone Duo's expanded inner display, unless
+/// a parent split turned it off with `allowsDuoSplit`. Declare it as a property of a view
+/// (`private var duoSplit = DuoSplitState()`) and read `duoSplit.isActive`.
+struct DuoSplitState: DynamicProperty {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.allowsDuoSplit) private var allowsDuoSplit
+
+    var isActive: Bool {
+        allowsDuoSplit && DuoEnvironment.isSplitAvailable(
+            horizontalSizeClass: horizontalSizeClass,
+            verticalSizeClass: verticalSizeClass
+        )
+    }
+}
+
 /// Renders a split `ArrangementView` when iPhone Duo's inner display is expanded and `allowsDuoSplit` is enabled.
 /// On all non-Duo iPhones and Duo's compact outer display / Split View, `compact` is returned unchanged.
 struct DuoAdaptiveSplit<Compact: View, Primary: View, Secondary: View>: View {
@@ -39,29 +55,62 @@ struct DuoAdaptiveSplit<Compact: View, Primary: View, Secondary: View>: View {
     @ViewBuilder let primary: () -> Primary
     @ViewBuilder let secondary: () -> Secondary
 
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @Environment(\.allowsDuoSplit) private var allowsDuoSplit
-
-    private var usesDuoSplit: Bool {
-        allowsDuoSplit && DuoEnvironment.isSplitAvailable(
-            horizontalSizeClass: horizontalSizeClass,
-            verticalSizeClass: verticalSizeClass
-        )
-    }
+    private var duoSplit = DuoSplitState()
 
     var body: some View {
-        if usesDuoSplit, #available(iOS 27.1, *) {
+        if duoSplit.isActive, #available(iOS 27.1, *) {
             ArrangementView {
-                primary()
-                    .splitArrangementLayoutRatio(primaryRatio)
+                DuoSplitPane(role: .primary) {
+                    primary()
+                }
+                .splitArrangementLayoutRatio(primaryRatio)
             } secondary: {
-                secondary()
+                DuoSplitPane(role: .secondary) {
+                    secondary()
+                }
             }
             .arrangementViewStyle(.split)
         } else {
             compact()
         }
+    }
+}
+
+extension DuoAdaptiveSplit where Compact == Primary {
+    /// For screens whose compact layout is the primary pane on its own (usually the list).
+    init(
+        primaryRatio: CGFloat = 0.42,
+        @ViewBuilder primary: @escaping () -> Primary,
+        @ViewBuilder secondary: @escaping () -> Secondary
+    ) {
+        self.init(primaryRatio: primaryRatio, compact: primary, primary: primary, secondary: secondary)
+    }
+}
+
+@available(iOS 27.1, *)
+private struct DuoSplitPane<Content: View>: View {
+    enum Role {
+        case primary
+        case secondary
+    }
+
+    let role: Role
+    @ViewBuilder let content: () -> Content
+
+    @Environment(\.splitArrangementAxis) private var axis
+
+    private var seamEdge: Edge.Set {
+        switch (axis ?? .horizontal, role) {
+        case (.horizontal, .primary): .trailing
+        case (.horizontal, .secondary): .leading
+        case (.vertical, .primary): .bottom
+        case (.vertical, .secondary): .top
+        }
+    }
+
+    var body: some View {
+        content()
+            .safeAreaPadding(seamEdge, 10)
     }
 }
 
@@ -92,12 +141,17 @@ struct DuoFloatingOverlayModifier<FloatingContent: View>: ViewModifier {
         } else {
             content.overlay(alignment: .bottomTrailing) {
                 if isVisible {
-                    floatingContent()
-                        .padding(.trailing, 20)
-                        .padding(.bottom, 12)
+                    floatingContent().standardFloatingPadding()
                 }
             }
         }
+    }
+}
+
+private extension View {
+    /// Where a floating button sits on every iPhone outside the Duo poses: inset from the bottom-trailing corner.
+    func standardFloatingPadding() -> some View {
+        padding(.trailing, 20).padding(.bottom, 12)
     }
 }
 
@@ -138,8 +192,7 @@ private struct DuoFloatingOverlay27_1<BaseContent: View, FloatingContent: View>:
                     }
                 } else {
                     floatingContent()
-                        .padding(.trailing, 20)
-                        .padding(.bottom, 12)
+                        .standardFloatingPadding()
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                 }
             }
@@ -257,6 +310,30 @@ extension View {
 
 enum DuoSheetPlacement {
     case leading, center, trailing
+}
+
+/// A list row that opens its detail: in a Duo split it selects the row (highlighted) so the detail
+/// shows in the secondary pane; otherwise it's a `NavigationLink` that pushes the detail.
+struct SplitSelectableRow<RowLabel: View, Destination: View>: View {
+    let isSplit: Bool
+    let isSelected: Bool
+    let select: () -> Void
+    @ViewBuilder let destination: () -> Destination
+    @ViewBuilder let label: () -> RowLabel
+
+    var body: some View {
+        if isSplit {
+            Button(action: select) {
+                label()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .listRowBackground(isSelected ? Color.accentColor.opacity(0.14) : nil)
+        } else {
+            NavigationLink(destination: destination, label: label)
+        }
+    }
 }
 
 #if os(iOS)

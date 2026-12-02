@@ -13,9 +13,9 @@ struct MarkPredictorView: View {
     let item: SubjectMarks
     var isEmbeddedInSplit: Bool = false
 
-    private struct Guess: Identifiable, Equatable {
+    private struct Guess: Identifiable {
         let id = UUID()
-        var text = "1"
+        var text: String
         var weight: Int
     }
 
@@ -24,30 +24,23 @@ struct MarkPredictorView: View {
     @State private var guesses: [Guess] = []
     @State private var selectedGrade: String = "1"
     @State private var newMarkWeight: Int
+    private let existingMarks: [Mark]
 
     init(item: SubjectMarks, isEmbeddedInSplit: Bool = false) {
         self.item = item
         self.isEmbeddedInSplit = isEmbeddedInSplit
+        self.existingMarks = MarksLogic.sortedNewestFirst(item).marks
         let counts = Dictionary(grouping: item.marks.compactMap(\.weight), by: { $0 }).mapValues(\.count)
         let initialWeight = counts.max { $0.value < $1.value }?.key ?? 1
         _newMarkWeight = State(initialValue: max(1, min(initialWeight, 10)))
     }
 
-    private var subjectName: String {
-        item.subject.name.isEmpty ? item.subject.abbrev : item.subject.name
-    }
+    private var subjectName: String { item.subject.fullName }
 
-    private var currentAverage: String? {
-        let text = item.averageText?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return text?.isEmpty == false ? text : nil
-    }
+    private var currentAverage: String? { item.averageText?.nonEmptyTrimmed }
 
     private var displayedAverage: String? {
         predicted ?? currentAverage
-    }
-
-    private var existingMarks: [Mark] {
-        MarksLogic.sortedNewestFirst(item).marks
     }
 
     var body: some View {
@@ -251,75 +244,16 @@ struct MarkPredictorView: View {
                 ForEach(existingMarks) { mark in
                     #if os(iOS)
                     NavigationLink {
-                        MarkDetailView(
-                            mark: mark,
-                            subject: item.subject,
-                            averageText: item.averageText,
-                            subjectNote: item.subjectNote
-                        )
+                        MarkDetailView(entry: SubjectMark(mark: mark, in: item))
                     } label: {
-                        existingMarkRow(mark)
+                        MarkRow(mark: mark, style: .predictor)
                     }
                     #else
-                    existingMarkRow(mark)
+                    MarkRow(mark: mark, style: .predictor)
                     #endif
                 }
             }
         }
-    }
-
-    private func existingMarkRow(_ mark: Mark) -> some View {
-        let caption = mark.caption?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let theme = mark.theme?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-        return HStack(spacing: 12) {
-            MarkBadge(text: mark.displayText)
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(caption.isEmpty ? "Známka" : caption)
-                        .font(.body.weight(.medium))
-                        .lineLimit(1)
-                    if mark.isNew == true {
-                        NewMarkDot()
-                    }
-                }
-                if !theme.isEmpty && theme != caption {
-                    Text(theme)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                let metadata = existingMarkMetadata(mark)
-                if !metadata.isEmpty {
-                    Text(metadata)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Spacer(minLength: 4)
-
-            if let calc = mark.calculatedMarkText?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !calc.isEmpty, calc != mark.displayText {
-                Text(calc)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .fixedSize()
-            }
-        }
-        .padding(.vertical, 2)
-    }
-
-    private func existingMarkMetadata(_ mark: Mark) -> String {
-        var parts: [String] = []
-        if let dateStr = mark.markDate {
-            parts.append(BakiDate.formatCzechDate(dateStr))
-        }
-        if let weight = mark.weight {
-            parts.append("Váha \(weight)")
-        }
-        return parts.joined(separator: " · ")
     }
 
     // MARK: - Calculation Helpers

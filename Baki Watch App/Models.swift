@@ -1,11 +1,19 @@
 import Foundation
 
-struct Subject: Codable, Identifiable {
+struct Subject: Decodable, Identifiable {
     let id: String
     let abbrev: String
     let name: String
 
+    /// Short label for compact rows: the abbreviation, else the name.
     var displayName: String { abbrev.isEmpty ? name : abbrev }
+    /// Full label for detail screens: the name, else the abbreviation.
+    var fullName: String { name.isEmpty ? abbrev : name }
+    /// The abbreviation when it adds something next to `fullName`.
+    var distinctAbbrev: String? {
+        guard !abbrev.isEmpty, !name.isEmpty, abbrev.lowercased() != name.lowercased() else { return nil }
+        return abbrev
+    }
 
     enum CodingKeys: String, CodingKey {
         case id = "Id"
@@ -21,7 +29,7 @@ struct Subject: Codable, Identifiable {
     }
 }
 
-struct Teacher: Codable, Identifiable {
+struct Teacher: Decodable, Identifiable {
     let id: String
     let abbrev: String
     let name: String
@@ -42,7 +50,7 @@ struct Teacher: Codable, Identifiable {
     }
 }
 
-struct Room: Codable, Identifiable {
+struct Room: Decodable, Identifiable {
     let id: String
     let abbrev: String
     let name: String
@@ -63,7 +71,7 @@ struct Room: Codable, Identifiable {
     }
 }
 
-struct TimetableResponse: Codable {
+struct TimetableResponse: Decodable {
     let hours: [Hour]
     let days: [Day]
     let subjects: [Subject]?
@@ -107,11 +115,16 @@ struct TimetableResponse: Codable {
     }
 }
 
-struct Hour: Codable, Identifiable {
+struct Hour: Decodable, Identifiable {
     let id: Int
     let caption: String
     let beginTime: String
     let endTime: String
+
+    /// "08:00 – 08:45", or nil when either time is missing.
+    var timeRange: String? {
+        beginTime.isEmpty || endTime.isEmpty ? nil : "\(beginTime) – \(endTime)"
+    }
 
     func dates(on baseDate: Date) -> (start: Date, end: Date)? {
         let beg = beginTime.split(separator: ":")
@@ -134,7 +147,7 @@ struct Hour: Codable, Identifiable {
     }
 }
 
-struct Day: Codable, Identifiable {
+struct Day: Decodable, Identifiable {
     var id: String { date }
     let atoms: [Atom]
     let dayOfWeek: Int
@@ -151,7 +164,7 @@ struct Day: Codable, Identifiable {
     }
 }
 
-struct Atom: Codable, Identifiable {
+struct Atom: Decodable, Identifiable {
     var id: String {
         "\(hourId)_\(subjectId ?? "")_\(teacherId ?? "")_\(roomId ?? "")_\(theme ?? "")_\(change?.changeType ?? "")_\(change?.description ?? "")"
     }
@@ -176,10 +189,9 @@ struct Atom: Codable, Identifiable {
     }
 }
 
-struct Change: Codable {
+struct Change: Decodable {
     let changeType: String?
     let description: String?
-    let time: String?
     let typeName: String?
 
     var displayDescription: String {
@@ -269,12 +281,11 @@ struct Change: Codable {
     enum CodingKeys: String, CodingKey {
         case changeType = "ChangeType"
         case description = "Description"
-        case time = "Time"
         case typeName = "TypeName"
     }
 }
 
-struct MarksResponse: Codable {
+struct MarksResponse: Decodable {
     let subjects: [SubjectMarks]
 
     enum CodingKeys: String, CodingKey {
@@ -282,26 +293,60 @@ struct MarksResponse: Codable {
     }
 }
 
-struct SubjectMarks: Codable, Identifiable {
+struct SubjectMarks: Decodable, Identifiable {
     var id: String { subject.id }
-    let marks: [Mark]
+    var marks: [Mark]
     let subject: Subject
     let averageText: String?
     let subjectNote: String?
-    let pointsOnly: Bool?
-    let markPredictionEnabled: Bool?
+
+    var markItems: [SubjectMark] {
+        marks.map { SubjectMark(mark: $0, subject: subject, averageText: averageText, subjectNote: subjectNote) }
+    }
+
+    var sortedNewestFirst: SubjectMarks {
+        var copy = self
+        copy.marks = marks.sortedNewestFirst { $0 }
+        return copy
+    }
 
     enum CodingKeys: String, CodingKey {
         case marks = "Marks"
         case subject = "Subject"
         case averageText = "AverageText"
         case subjectNote = "SubjectNote"
-        case pointsOnly = "PointsOnly"
-        case markPredictionEnabled = "MarkPredictionEnabled"
     }
 }
 
-struct Mark: Codable, Identifiable {
+/// A mark together with the subject it belongs to.
+struct SubjectMark: Identifiable {
+    var id: String { mark.id }
+    let mark: Mark
+    let subject: Subject
+    let averageText: String?
+    let subjectNote: String?
+
+    /// Every mark of every subject, newest first.
+    static func recent(from subjects: [SubjectMarks]) -> [SubjectMark] {
+        subjects.flatMap(\.markItems).sortedNewestFirst(by: \.mark)
+    }
+}
+
+extension Array {
+    /// Newest mark first; marks from the same moment put new ones first, then the higher id.
+    func sortedNewestFirst(by mark: (Element) -> Mark) -> [Element] {
+        map { (element: $0, mark: mark($0), date: mark($0).parsedDate ?? .distantPast) }
+            .sorted { a, b in
+                if a.date != b.date { return a.date > b.date }
+                let (aNew, bNew) = (a.mark.isNew == true, b.mark.isNew == true)
+                if aNew != bNew { return aNew }
+                return a.mark.id > b.mark.id
+            }
+            .map(\.element)
+    }
+}
+
+struct Mark: Decodable, Identifiable {
     let id: String
     let markDate: String?
     let caption: String?
@@ -313,6 +358,12 @@ struct Mark: Codable, Identifiable {
     let classRankText: String?
 
     var displayText: String { markText ?? "" }
+
+    /// The calculated mark when it differs from the shown one.
+    var distinctCalculatedText: String? {
+        guard let calculated = calculatedMarkText?.nonBlank, calculated != displayText else { return nil }
+        return calculated
+    }
 
     var parsedDate: Date? {
         BakiDate.parse(markDate)
@@ -350,7 +401,7 @@ struct Mark: Codable, Identifiable {
     }
 }
 
-struct KomensResponse: Codable {
+struct KomensResponse: Decodable {
     let messages: [KomensMessage]?
 
     enum CodingKeys: String, CodingKey {
@@ -358,7 +409,7 @@ struct KomensResponse: Codable {
     }
 }
 
-struct KomensMessage: Codable, Identifiable {
+struct KomensMessage: Decodable, Identifiable {
     let id: String
     let title: String?
     let text: String?
@@ -367,12 +418,10 @@ struct KomensMessage: Codable, Identifiable {
     var read: Bool?
     let sender: KomensSender?
     let relevantName: String?
-    let canConfirm: Bool?
-    let confirmed: Bool?
-    let lifeTime: String?
 
-    var awaitsConfirmation: Bool {
-        (canConfirm == true && confirmed != true) || lifeTime?.caseInsensitiveCompare("ToConfirm") == .orderedSame && confirmed != true
+    var senderName: String? {
+        guard let name = sender?.name ?? relevantName, !name.isEmpty else { return nil }
+        return name
     }
 
     var isUnread: Bool {
@@ -400,35 +449,23 @@ struct KomensMessage: Codable, Identifiable {
         case read = "Read"
         case sender = "Sender"
         case relevantName = "RelevantName"
-        case canConfirm = "CanConfirm"
-        case confirmed = "Confirmed"
-        case lifeTime = "LifeTime"
     }
 }
 
-struct KomensSender: Codable, Identifiable {
-    let id: String
-    let type: String?
+struct KomensSender: Decodable {
     let name: String?
 
     enum CodingKeys: String, CodingKey {
-        case id = "Id"
-        case type = "Type"
         case name = "Name"
     }
 }
 
-struct KomensAttachment: Codable, Identifiable {
+/// Only counted on the watch; attachments are opened on the phone.
+struct HomeworkAttachment: Decodable {
     let id: String
-    let name: String?
-    let type: String?
-    let size: Int?
 
     enum CodingKeys: String, CodingKey {
         case id = "Id"
-        case name = "Name"
-        case type = "Type"
-        case size = "Size"
     }
 }
 
@@ -448,23 +485,16 @@ struct Homework: Decodable, Identifiable {
     let notice: String?
     var done: Bool?
     let closed: Bool?
-    let electronic: Bool?
-    let hour: Int?
-    let group: HomeworkRef?
     let subject: HomeworkRef?
     let teacher: HomeworkRef?
-    let attachments: [KomensAttachment]?
+    let attachments: [HomeworkAttachment]?
 
-    var startDate: Date? { BakiDate.parse(dateStart) }
     var dueDate: Date? { BakiDate.parse(dateEnd) }
     var isDone: Bool { done == true }
     var isClosed: Bool { closed == true }
 
     var subjectName: String {
-        let name = subject?.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !name.isEmpty { return name }
-        let abbrev = subject?.abbrev?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return abbrev.isEmpty ? "Úkol" : abbrev
+        subject?.name?.nonBlank ?? subject?.abbrev?.nonBlank ?? "Úkol"
     }
 
     var contentText: String {
@@ -480,9 +510,6 @@ struct Homework: Decodable, Identifiable {
         case notice = "Notice"
         case done = "Done"
         case closed = "Closed"
-        case electronic = "Electronic"
-        case hour = "Hour"
-        case group = "Group"
         case subject = "Subject"
         case teacher = "Teacher"
         case attachments = "Attachments"
@@ -490,13 +517,89 @@ struct Homework: Decodable, Identifiable {
 }
 
 struct HomeworkRef: Decodable {
-    let id: String?
     let abbrev: String?
     let name: String?
 
     enum CodingKeys: String, CodingKey {
-        case id = "Id"
         case abbrev = "Abbrev"
         case name = "Name"
+    }
+}
+
+extension String {
+    /// The string without surrounding whitespace, or nil when nothing is left.
+    var nonBlank: String? {
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
+extension Error {
+    /// True for errors that only mean the request was cancelled, which screens ignore.
+    var isCancellation: Bool {
+        self is CancellationError || (self as? URLError)?.code == .cancelled
+    }
+}
+
+/// One timetable slot: the atom shown for an hour of a day, with its references resolved.
+struct Lesson: Identifiable {
+    enum TimeStatus {
+        case upcoming, ongoing, finished
+    }
+
+    let atom: Atom
+    let day: Day
+    let hour: Hour
+    let subject: Subject?
+    let teacher: Teacher?
+    let room: Room?
+    let start: Date
+    let end: Date
+
+    var id: String { "\(day.date)_\(atom.id)" }
+
+    func status(at now: Date) -> TimeStatus {
+        if now < start { return .upcoming }
+        return now < end ? .ongoing : .finished
+    }
+
+    /// The lesson to show first: the ongoing one, else the next one, preferring lessons that aren't cancelled.
+    static func focusIndex(in lessons: [Lesson], at now: Date = Date()) -> Int {
+        let preferences: [(Lesson) -> Bool] = [
+            { !$0.atom.isCancelled && $0.status(at: now) == .ongoing },
+            { !$0.atom.isCancelled && $0.status(at: now) == .upcoming },
+            { $0.status(at: now) == .ongoing },
+            { $0.status(at: now) == .upcoming }
+        ]
+        for matches in preferences {
+            if let index = lessons.firstIndex(where: matches) { return index }
+        }
+        return 0
+    }
+}
+
+extension TimetableResponse {
+    /// The lessons of a day in hour order. Each hour shows one atom that has a subject, change or theme,
+    /// preferring one that isn't cancelled (split groups list several atoms per hour).
+    func lessons(in day: Day) -> [Lesson] {
+        guard let dayDate = BakiDate.parse(day.date) else { return [] }
+        return Dictionary(grouping: day.atoms, by: \.hourId)
+            .sorted { $0.key < $1.key }
+            .compactMap { hourId, atoms in
+                let candidates = atoms.filter { $0.subjectId != nil || $0.change != nil || $0.theme != nil }
+                guard let atom = candidates.first(where: { !$0.isCancelled }) ?? candidates.first,
+                      let hour = hour(id: hourId),
+                      let dates = hour.dates(on: dayDate) else { return nil }
+                return Lesson(
+                    atom: atom,
+                    day: day,
+                    hour: hour,
+                    subject: subject(id: atom.subjectId),
+                    teacher: teacher(id: atom.teacherId),
+                    room: room(id: atom.roomId),
+                    start: dates.start,
+                    end: dates.end
+                )
+            }
     }
 }

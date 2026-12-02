@@ -1,9 +1,9 @@
 #if os(macOS)
 import SwiftUI
 
-/// Sidebar destinations of the Mac app. Order matches the ⌘1–⌘9 shortcuts in the Přejít menu.
+/// Sidebar destinations of the Mac app. First 9 items match the ⌘1–⌘9 shortcuts in the Přejít menu.
 enum AppSection: String, CaseIterable, Identifiable {
-    case marks, timetable, homework, komens, absence, certificate, noticeboard, predictor, themes
+    case marks, timetable, homework, komens, substitutions, absence, noticeboard, events, predictor, themes, certificate, classFund, webModules, infochannel, gdpr
 
     static let lastKey = "lastSection"
 
@@ -16,10 +16,16 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .homework: return "Úkoly"
         case .komens: return "Komens"
         case .absence: return "Absence"
+        case .substitutions: return "Suplování"
+        case .events: return "Plán akcí"
         case .noticeboard: return "Nástěnka"
         case .predictor: return "Předvídač"
         case .certificate: return "Vysvědčení"
         case .themes: return "Témata"
+        case .classFund: return "Třídní fond"
+        case .webModules: return "Webové moduly"
+        case .infochannel: return "Informační kanál"
+        case .gdpr: return "GDPR"
         }
     }
 
@@ -30,10 +36,16 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .homework: return "checklist"
         case .komens: return "envelope"
         case .absence: return "person.badge.clock"
+        case .substitutions: return "arrow.triangle.2.circlepath"
+        case .events: return "sparkles"
         case .noticeboard: return "pin"
         case .predictor: return "wand.and.sparkles"
         case .certificate: return "graduationcap"
         case .themes: return "book.pages"
+        case .classFund: return "creditcard"
+        case .webModules: return "safari"
+        case .infochannel: return "megaphone"
+        case .gdpr: return "hand.raised"
         }
     }
 
@@ -43,12 +55,18 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .marks: MacMarksView()
         case .timetable: MacTimetableView()
         case .homework: MacHomeworkView()
-        case .komens: MacMessagesView(type: .received)
+        case .komens: MacMessagesView(source: .komens(.received))
         case .absence: MacAbsenceView()
-        case .noticeboard: MacMessagesView(type: .noticeboard)
+        case .substitutions: MacSubstitutionsView()
+        case .events: MacEventsView()
+        case .noticeboard: MacMessagesView(source: .noticeboard)
         case .predictor: MacPredictorView()
         case .certificate: MacCertificateView()
         case .themes: MacThemesView()
+        case .classFund: MacClassFundView()
+        case .webModules: MacWebModulesView()
+        case .infochannel: MacInfochannelView()
+        case .gdpr: MacGdprView()
         }
     }
 }
@@ -93,7 +111,7 @@ struct BakiCommands: Commands {
         CommandMenu("Přejít") {
             ForEach(Array(AppSection.allCases.enumerated()), id: \.element) { index, section in
                 Button(section.title) { navigator?.select(section) }
-                    .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
+                    .keyboardShortcut(index < 9 ? KeyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command) : nil)
                     .disabled(navigator == nil)
             }
         }
@@ -118,20 +136,11 @@ struct BakiCommands: Commands {
 /// Mail-style window: glass sidebar | list | detail. Screens fill the middle column and show the
 /// selected item in the detail column through `MacDetailModel`.
 struct MacMainView: View {
-    @State private var unreadCount = 0
-    @State private var user: UserInfo?
+    @State private var selection: AppSection? = SavedMode.restored(forKey: AppSection.lastKey, default: AppSection.marks)
+    @State private var unreadCount = BakiClient.shared.cachedMessages(type: .received)?.filter(\.isUnread).count ?? 0
+    @State private var user = BakiClient.shared.cachedUser()
+    @State private var isAtSchool: Bool?
     @State private var detailModel = MacDetailModel()
-    @State private var selection: AppSection?
-    @AppStorage(AppSection.lastKey) private var lastSection = AppSection.marks.rawValue
-
-    init() {
-        let defaults = UserDefaults.standard
-        let restore = defaults.bool(forKey: AppTab.restoreKey)
-        let saved = defaults.string(forKey: AppSection.lastKey).flatMap(AppSection.init(rawValue:))
-        _selection = State(initialValue: restore ? saved ?? .marks : .marks)
-        _user = State(initialValue: BakiClient.shared.cachedUser())
-        _unreadCount = State(initialValue: BakiClient.shared.cachedMessages(type: .received)?.filter(\.isUnread).count ?? 0)
-    }
 
     var body: some View {
         NavigationSplitView {
@@ -143,11 +152,19 @@ struct MacMainView: View {
                     sidebarRow(.komens)
                 }
                 Section("Další") {
+                    sidebarRow(.substitutions)
                     sidebarRow(.absence)
-                    sidebarRow(.certificate)
                     sidebarRow(.noticeboard)
+                    sidebarRow(.events)
                     sidebarRow(.predictor)
                     sidebarRow(.themes)
+                    sidebarRow(.certificate)
+                }
+                Section("Služby") {
+                    sidebarRow(.classFund)
+                    sidebarRow(.webModules)
+                    sidebarRow(.infochannel)
+                    sidebarRow(.gdpr)
                 }
             }
             .listStyle(.sidebar)
@@ -168,12 +185,15 @@ struct MacMainView: View {
         .focusedSceneValue(\.sectionNavigator, SectionNavigator { selection = $0 })
         .onChange(of: selection) {
             detailModel.reset()
-            if let selection { lastSection = selection.rawValue }
+            if let selection {
+                UserDefaults.standard.set(selection.rawValue, forKey: AppSection.lastKey)
+            }
         }
-        .task { await refreshUnreadCount() }
+        // Fetching the inbox broadcasts its unread count, which the badge follows.
+        .task { await fetchInbox() }
         .task {
             for await _ in NotificationCenter.default.notifications(named: .bakiKomensReadChanged) {
-                await refreshUnreadCount()
+                await fetchInbox()
             }
         }
         .task {
@@ -181,13 +201,6 @@ struct MacMainView: View {
                 if let count = notification.userInfo?["count"] as? Int {
                     unreadCount = count
                 }
-            }
-        }
-        .task {
-            for await _ in NotificationCenter.default.notifications(named: .bakiDidSignOut) {
-                user = nil
-                unreadCount = 0
-                detailModel.reset()
             }
         }
     }
@@ -206,23 +219,38 @@ struct MacMainView: View {
 
     /// Signed-in account at the bottom of the sidebar, with a shortcut to Settings.
     private var accountFooter: some View {
-        let name = user?.displayName ?? ""
+        let name = user?.displayName.nonEmptyTrimmed
         let details = [user?.className, user?.displayUserType].compactMap { $0 }.joined(separator: " · ")
 
         return HStack(spacing: 10) {
-            SenderAvatar(name: name.isEmpty ? nil : name)
+            SenderAvatar(name: name)
                 .scaleEffect(0.75)
                 .frame(width: 34, height: 34)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(name.isEmpty ? "Účet" : name)
+                Text(name ?? "Účet")
                     .font(.callout.weight(.medium))
                     .lineLimit(1)
-                if !details.isEmpty {
-                    Text(details)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                if !details.isEmpty || isAtSchool != nil {
+                    HStack(spacing: 5) {
+                        if let isAtSchool {
+                            Circle()
+                                .fill(isAtSchool ? Color.green : Color.secondary.opacity(0.5))
+                                .frame(width: 6, height: 6)
+                                .accessibilityLabel(isAtSchool ? "Ve škole" : "Mimo školu")
+                        }
+                        if !details.isEmpty {
+                            Text(details)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else if let isAtSchool {
+                            Text(isAtSchool ? "Ve škole" : "Mimo školu")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
                 }
             }
 
@@ -239,15 +267,17 @@ struct MacMainView: View {
         .glassEffect(.regular, in: .rect(cornerRadius: 16, style: .continuous))
         .padding(10)
         .task {
-            guard user == nil else { return }
-            user = try? await BakiClient.shared.fetchUser()
+            if user == nil {
+                user = try? await BakiClient.shared.fetchUser()
+            }
+            if let presence = try? await BakiClient.shared.fetchStudentAtSchool() {
+                isAtSchool = presence
+            }
         }
     }
 
-    private func refreshUnreadCount() async {
-        if let messages = try? await BakiClient.shared.fetchMessages(type: .received) {
-            unreadCount = messages.filter(\.isUnread).count
-        }
+    private func fetchInbox() async {
+        _ = try? await BakiClient.shared.fetchMessages(type: .received)
     }
 }
 

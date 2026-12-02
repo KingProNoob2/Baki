@@ -21,21 +21,10 @@ final class PushService {
     private(set) var deviceToken: String?
     private(set) var syncedDeviceToken: String?
 
+    /// Stored normalised (see `ServerURL.normalize`).
     var serverURL: String {
-        get { Self.normalizeURL(CredentialStorage.get(Key.serverURL)) }
-        set { CredentialStorage.set(Self.normalizeURL(newValue), forKey: Key.serverURL) }
-    }
-
-    private static func normalizeURL(_ raw: String) -> String {
-        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return "" }
-        if !value.hasPrefix("http://") && !value.hasPrefix("https://") {
-            value = "https://" + value
-        }
-        while value.hasSuffix("/") {
-            value.removeLast()
-        }
-        return value
+        get { CredentialStorage.get(Key.serverURL) }
+        set { CredentialStorage.set(ServerURL.normalize(newValue), forKey: Key.serverURL) }
     }
 
     var apiKey: String {
@@ -95,16 +84,21 @@ final class PushService {
 
     // MARK: - Server calls
 
-    private func post(_ path: String, body: [String: Any]) async throws {
-        guard let url = URL(string: serverURL + path), serverURL.hasPrefix("http") else {
+    /// A JSON POST to the push server, authorized with the API key.
+    private func makeRequest(_ path: String, body: [String: Any], timeout: TimeInterval) throws -> URLRequest {
+        guard let url = ServerURL.validated(serverURL, path: path) else {
             throw PushError.invalidServer
         }
-        var request = URLRequest(url: url, timeoutInterval: 20)
+        var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "POST"
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
 
+    private func post(_ path: String, body: [String: Any]) async throws {
+        let request = try makeRequest(path, body: body, timeout: 20)
         let (_, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw PushError.failed(0) }
         switch http.statusCode {
@@ -139,16 +133,13 @@ final class PushService {
     /// server can poll Bakaláři; the app doesn't store it.
     func connect(password: String) async throws {
         let generation = BakiClient.shared.sessionGeneration
-        let requestBody = try body(password: password)
-        let sentToken = requestBody["device_token"] as? String
-        try await post("/v1/register", body: requestBody)
+        guard let sentToken = deviceToken else { throw PushError.noDeviceToken }
+        try await post("/v1/register", body: body(password: password))
         guard BakiClient.shared.sessionGeneration == generation, CredentialStorage.hasValidSession else { return }
         isConnected = true
         syncedDeviceToken = sentToken
         UserDefaults.standard.set(true, forKey: Key.connected)
-        if let sentToken {
-            UserDefaults.standard.set(sentToken, forKey: Key.syncedDeviceToken)
-        }
+        UserDefaults.standard.set(sentToken, forKey: Key.syncedDeviceToken)
         // The server takes over, so the app stops polling by itself.
         NotificationService.shared.stopForegroundPolling()
         NotificationService.shared.scheduleBackgroundRefresh()
@@ -176,27 +167,15 @@ final class PushService {
         markDisconnected()
     }
 
-    /// Called while signing out, before the credentials are wiped.
+    /// Called while signing out, before the credentials are wiped, so the request is built right away
+    /// and sent without waiting for it.
     func disconnectOnSignOut() {
-        let base = serverURL
-        guard isConnected,
-              !base.isEmpty,
-              base.hasPrefix("http"),
-              let url = URL(string: base + "/v1/unregister"),
-              let body = try? body(),
-              let payloadData = try? JSONSerialization.data(withJSONObject: body) else {
-            markDisconnected()
-            return
-        }
-        let key = apiKey
+        let request = isConnected ? (try? makeRequest("/v1/unregister", body: body(), timeout: 10)) : nil
         markDisconnected()
-        Task.detached {
-            var request = URLRequest(url: url, timeoutInterval: 10)
-            request.httpMethod = "POST"
-            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = payloadData
-            _ = try? await URLSession.shared.data(for: request)
+        if let request {
+            Task.detached {
+                _ = try? await URLSession.shared.data(for: request)
+            }
         }
     }
 

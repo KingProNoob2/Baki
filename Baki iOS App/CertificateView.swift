@@ -1,36 +1,84 @@
-#if os(iOS)
 import SwiftUI
 
-/// Vysvědčení (iOS): zobrazuje závěrečné známky ze všech pololetí studia.
-struct CertificateScreen: View {
-    @State private var terms: [CertificateTerm]
-    @State private var selectedTermId: String?
-    @State private var isLoading = false
-    @State private var loaded: Bool
-    @State private var loadFailed = false
+extension RemoteStore where Value == [CertificateTerm] {
+    /// All certificate terms, newest first.
+    static func certificate() -> RemoteStore<[CertificateTerm]> {
+        RemoteStore(
+            cached: BakiClient.shared.cachedFinalMarks(),
+            placeholder: [],
+            prepare: { CertificateTerm.sortedNewestFirst($0) }
+        ) {
+            try await BakiClient.shared.fetchFinalMarks()
+        }
+    }
+}
 
-    init() {
-        let cached = BakiClient.shared.cachedFinalMarks()
-        _terms = State(initialValue: cached ?? [])
-        _loaded = State(initialValue: cached != nil)
+extension CertificateTerm {
+    /// How the overall result ("prospěl s vyznamenáním", "neprospěl", …) is highlighted.
+    enum AchievementKind {
+        case honors, failed, unclassified, passed
+
+        var color: Color {
+            switch self {
+            case .honors: return .orange
+            case .failed: return .red
+            case .unclassified: return .secondary
+            case .passed: return .green
+            }
+        }
+
+        var systemImage: String {
+            switch self {
+            case .honors: return "star.fill"
+            case .failed: return "xmark.seal.fill"
+            case .unclassified: return "questionmark.circle.fill"
+            case .passed: return "checkmark.seal.fill"
+            }
+        }
     }
 
-    private var selectedTerm: CertificateTerm? {
-        if let selectedTermId {
-            return terms.first { $0.id == selectedTermId } ?? terms.first
+    /// The overall result, or nil when the school left it empty.
+    var achievement: (text: String, kind: AchievementKind)? {
+        guard let text = achievementText?.nonEmptyTrimmed else { return nil }
+        let kind: AchievementKind
+        if text.localizedCaseInsensitiveContains("vyznamen") {
+            kind = .honors
+        } else if text.localizedCaseInsensitiveContains("neprosp") {
+            kind = .failed
+        } else if text.localizedCaseInsensitiveContains("neklasif") || text.localizedCaseInsensitiveContains("nehodno") {
+            kind = .unclassified
+        } else {
+            kind = .passed
         }
-        return terms.first
+        return (text.capitalizedFirst, kind)
+    }
+
+    var averageText: String? {
+        marksAverage.map { $0.formatted(.number.precision(.fractionLength(2))) }
+    }
+}
+
+#if os(iOS)
+/// Vysvědčení (iOS): zobrazuje závěrečné známky ze všech pololetí studia.
+struct CertificateScreen: View {
+    @State private var store: RemoteStore<[CertificateTerm]> = .certificate()
+    @State private var selectedTermId: String?
+
+    private var terms: [CertificateTerm] { store.value }
+
+    private var selectedTerm: CertificateTerm? {
+        terms.first { $0.id == selectedTermId } ?? terms.first
     }
 
     var body: some View {
         Group {
-            if !loaded || (terms.isEmpty && isLoading) {
+            if !store.hasLoaded || (terms.isEmpty && store.isLoading) {
                 ProgressView()
-            } else if terms.isEmpty && loadFailed {
+            } else if terms.isEmpty && store.loadFailed {
                 ContentUnavailableView {
                     Label("Vysvědčení se nepodařilo načíst", systemImage: "exclamationmark.triangle")
                 } actions: {
-                    Button("Zkusit znovu") { Task { await load() } }
+                    Button("Zkusit znovu") { Task { await store.load() } }
                 }
             } else if terms.isEmpty {
                 ContentUnavailableView(
@@ -49,8 +97,8 @@ struct CertificateScreen: View {
             }
         }
         .navigationTitle("Vysvědčení")
-        .task { await load() }
-        .refreshable { await load() }
+        .task { await store.load() }
+        .refreshable { await store.load() }
     }
 
     private var compactList: some View {
@@ -110,7 +158,10 @@ struct CertificateScreen: View {
                 Menu {
                     ForEach(termsBySchoolYear, id: \.year) { group in
                         Section(group.terms.first?.gradeSubtitle ?? group.year) {
-                            Picker("Pololetí", selection: $selectedTermId) {
+                            Picker("Pololetí", selection: Binding(
+                                get: { selectedTerm?.id },
+                                set: { selectedTermId = $0 }
+                            )) {
                                 ForEach(group.terms) { term in
                                     Text(term.semesterTitle).tag(Optional(term.id))
                                 }
@@ -149,8 +200,7 @@ struct CertificateScreen: View {
                     }
                 }
 
-                if let avg = term.marksAverage {
-                    let avgStr = avg.formatted(.number.precision(.fractionLength(2)))
+                if let avg = term.marksAverage, let avgStr = term.averageText {
                     VStack(spacing: 2) {
                         Text("Celkový průměr")
                             .font(.caption.weight(.medium))
@@ -162,26 +212,16 @@ struct CertificateScreen: View {
                     .padding(.vertical, 2)
                 }
 
-                if let achievement = term.achievementText?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !achievement.isEmpty {
-                    let isHonors = achievement.localizedCaseInsensitiveContains("vyznamen")
-                    let isFail = achievement.localizedCaseInsensitiveContains("neprosp")
-                    let isNeutral = achievement.localizedCaseInsensitiveContains("neklasif")
-                        || achievement.localizedCaseInsensitiveContains("nehodno")
-                    let badgeColor: Color = isHonors ? .orange : (isFail ? .red : (isNeutral ? .secondary : .green))
-                    let badgeIcon = isHonors ? "star.fill" : (isFail ? "xmark.seal.fill" : (isNeutral ? "questionmark.circle.fill" : "checkmark.seal.fill"))
+                if let achievement = term.achievement {
                     HStack(spacing: 6) {
-                        Image(systemName: badgeIcon)
-                        Text(achievement.capitalizedFirst)
+                        Image(systemName: achievement.kind.systemImage)
+                        Text(achievement.text)
                             .font(.subheadline.weight(.semibold))
                     }
-                    .foregroundStyle(badgeColor)
+                    .foregroundStyle(achievement.kind.color)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 6)
-                    .background(
-                        badgeColor.opacity(0.14),
-                        in: Capsule()
-                    )
+                    .background(achievement.kind.color.opacity(0.14), in: Capsule())
                 }
 
                 Divider()
@@ -248,9 +288,9 @@ struct CertificateScreen: View {
                     HStack(spacing: 12) {
                         MarkBadge(text: mark.markText)
 
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: BakiRowStyle.lineSpacing) {
                             Text(subject.name)
-                                .font(.body.weight(.medium))
+                                .font(.headline)
                                 .lineLimit(2)
 
                             if let abbrev = subject.abbrev {
@@ -271,37 +311,11 @@ struct CertificateScreen: View {
                             }
                         }
                     }
-                    .padding(.vertical, 2)
+                    .bakiRow()
                 }
             }
         } header: {
             Text("Závěrečné známky (\(term.finalMarks.count))")
-        }
-    }
-
-    // MARK: - Loading
-
-    private func load() async {
-        isLoading = true
-        defer { isLoading = false }
-
-        do {
-            let fetched = try await BakiClient.shared.fetchFinalMarks()
-            guard !Task.isCancelled else { return }
-            terms = CertificateTerm.sortedNewestFirst(fetched)
-            loadFailed = false
-            loaded = true
-            if selectedTermId == nil {
-                selectedTermId = terms.first?.id
-            }
-        } catch is CancellationError {
-            return
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            return
-        } catch {
-            guard !Task.isCancelled else { return }
-            if terms.isEmpty { loadFailed = true }
-            loaded = true
         }
     }
 }

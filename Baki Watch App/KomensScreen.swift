@@ -6,26 +6,42 @@ struct KomensScreen: View {
         var message: KomensMessage
         let isNotice: Bool
         var id: String { (isNotice ? "n-" : "k-") + message.id }
+
+        /// Both sources in one list, newest first.
+        static func merged(received: [KomensMessage]?, notices: [KomensMessage]?) -> [Entry] {
+            ((received ?? []).map { Entry(message: $0, isNotice: false) }
+                + (notices ?? []).map { Entry(message: $0, isNotice: true) })
+                .sorted { ($0.message.parsedDate ?? .distantPast) > ($1.message.parsedDate ?? .distantPast) }
+        }
     }
 
     @State private var entries: [Entry]
     @State private var isLoading: Bool = false
     @State private var loaded: Bool
     @State private var loadFailed: Bool = false
+    @State private var searchText: String = ""
+
+    private var trimmedQuery: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var filteredEntries: [Entry] {
+        guard !trimmedQuery.isEmpty else { return entries }
+        return entries.filter { entry in
+            let message = entry.message
+            let kind = entry.isNotice ? "Nástěnka" : "Komens"
+            return message.senderName?.localizedStandardContains(trimmedQuery) == true
+                || message.title?.localizedStandardContains(trimmedQuery) == true
+                || kind.localizedStandardContains(trimmedQuery)
+                || message.plainText.localizedStandardContains(trimmedQuery)
+        }
+    }
 
     init() {
-        let komens = BakiClient.shared.cachedMessages(type: .received)
-        let board = BakiClient.shared.cachedMessages(type: .noticeboard)
-        if komens != nil || board != nil {
-            let seeded = ((komens ?? []).map { Entry(message: $0, isNotice: false) }
-                + (board ?? []).map { Entry(message: $0, isNotice: true) })
-                .sorted { ($0.message.parsedDate ?? .distantPast) > ($1.message.parsedDate ?? .distantPast) }
-            _entries = State(initialValue: seeded)
-            _loaded = State(initialValue: true)
-        } else {
-            _entries = State(initialValue: [])
-            _loaded = State(initialValue: false)
-        }
+        let received = BakiClient.shared.cachedMessages(type: .received)
+        let notices = BakiClient.shared.cachedMessages(type: .noticeboard)
+        _entries = State(initialValue: Entry.merged(received: received, notices: notices))
+        _loaded = State(initialValue: received != nil || notices != nil)
     }
 
     var body: some View {
@@ -41,21 +57,101 @@ struct KomensScreen: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !trimmedQuery.isEmpty && filteredEntries.isEmpty {
+                VStack(spacing: 6) {
+                    Spacer(minLength: 4)
+
+                    Image(systemName: "magnifyingglass")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+
+                    Text("Nic nenalezeno")
+                        .font(.headline)
+
+                    Text("„\(trimmedQuery)“")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 8)
+
+                    Button("Zrušit hledání") {
+                        withAnimation {
+                            searchText = ""
+                        }
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.top, 55)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(entries) { entry in
-                    NavigationLink {
-                        MessageDetailView(message: entry.message)
-                            .onAppear { markAsRead(entry) }
-                    } label: {
-                        messageRow(entry)
+                List {
+                    if !trimmedQuery.isEmpty {
+                        Section {
+                            ForEach(filteredEntries) { entry in
+                                entryLink(entry)
+                            }
+                        } header: {
+                            HStack(spacing: 6) {
+                                TextFieldLink(prompt: Text("Hledat zprávy")) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "magnifyingglass")
+                                        Text(trimmedQuery)
+                                            .lineLimit(1)
+                                    }
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                } onSubmit: { text in
+                                    withAnimation {
+                                        searchText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+
+                                Spacer()
+
+                                Button {
+                                    withAnimation {
+                                        searchText = ""
+                                    }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Zrušit hledání")
+                            }
+                            .padding(.horizontal, 2)
+                            .padding(.bottom, 2)
+                            .textCase(nil)
+                        }
+                    } else {
+                        ForEach(filteredEntries) { entry in
+                            entryLink(entry)
+                        }
                     }
                 }
                 .padding(.top, 60)
             }
         }
         .bakiHeader("Komens")
-        .onAppear {
-            PhoneLinkManager.shared.stopHandoff()
+        .toolbar {
+            if !entries.isEmpty || !trimmedQuery.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    TextFieldLink(prompt: Text("Hledat zprávy")) {
+                        Image(systemName: "magnifyingglass")
+                    } onSubmit: { text in
+                        withAnimation {
+                            searchText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    }
+                    .tint(trimmedQuery.isEmpty ? nil : .blue)
+                    .accessibilityLabel("Hledat zprávy")
+                }
+            }
         }
         .task {
             await loadMessages()
@@ -65,12 +161,21 @@ struct KomensScreen: View {
         }
     }
 
+    private func entryLink(_ entry: Entry) -> some View {
+        NavigationLink {
+            MessageDetailView(message: entry.message)
+                .onAppear { markAsRead(entry) }
+        } label: {
+            messageRow(entry)
+        }
+    }
+
     private func messageRow(_ entry: Entry) -> some View {
         let message = entry.message
         let tint: Color = entry.isNotice ? .orange : .blue
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
-                if let sender = message.sender?.name ?? message.relevantName, !sender.isEmpty {
+                if let sender = message.senderName {
                     Text(sender)
                         .font(.headline)
                         .lineLimit(1)
@@ -91,7 +196,7 @@ struct KomensScreen: View {
                 }
             }
 
-            if let title = message.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            if let title = message.title?.nonBlank {
                 Text(title)
                     .font(.subheadline)
                     .lineLimit(1)
@@ -110,33 +215,21 @@ struct KomensScreen: View {
         guard !entry.isNotice,
               message.read == false,
               let index = entries.firstIndex(where: { $0.id == entry.id }) else { return }
+        // Optimistic: the row stays read even if the request fails.
         entries[index].message.read = true
-        Task { @MainActor in
-            do {
-                try await BakiClient.shared.markMessageAsRead(message)
-            } catch is CancellationError {
-                return
-            } catch let urlError as URLError where urlError.code == .cancelled {
-                return
-            } catch {
-                // Keep UI read state unless the server rejected it on an active non-cancelled call,
-                // avoiding spurious unread flicker on navigation transitions.
-            }
-        }
+        Task { try? await BakiClient.shared.markMessageAsRead(message) }
     }
 
     private func loadMessages() async {
         isLoading = true
         defer { isLoading = false }
-        async let received = try? BakiClient.shared.fetchMessages(type: .received)
-        async let notices = try? BakiClient.shared.fetchMessages(type: .noticeboard)
-        let (komens, board) = await (received, notices)
+        async let fetchedReceived = try? BakiClient.shared.fetchMessages(type: .received)
+        async let fetchedNotices = try? BakiClient.shared.fetchMessages(type: .noticeboard)
+        let (received, notices) = await (fetchedReceived, fetchedNotices)
         guard !Task.isCancelled else { return }
         loaded = true
-        if komens != nil || board != nil {
-            entries = ((komens ?? []).map { Entry(message: $0, isNotice: false) }
-                + (board ?? []).map { Entry(message: $0, isNotice: true) })
-                .sorted { ($0.message.parsedDate ?? .distantPast) > ($1.message.parsedDate ?? .distantPast) }
+        if received != nil || notices != nil {
+            entries = Entry.merged(received: received, notices: notices)
             loadFailed = false
         } else if entries.isEmpty {
             loadFailed = true
@@ -181,7 +274,7 @@ struct MessageDetailView: View {
 
     @State private var tappedURL: URL?
     @State private var showOpenAlert: Bool = false
-    @State private var openingOnWatch: Bool = false
+    /// The system action: read here, outside the override below, so it really opens the link on the watch.
     @Environment(\.openURL) private var systemOpenURL
 
     var body: some View {
@@ -191,14 +284,14 @@ struct MessageDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 VStack(alignment: .leading, spacing: 6) {
-                    if let title = message.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                    if let title = message.title?.nonBlank {
                         Text(title)
                             .font(.headline)
                             .bold()
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    if let sender = message.sender?.name ?? message.relevantName, !sender.isEmpty {
+                    if let sender = message.senderName {
                         HStack(spacing: 5) {
                             Image(systemName: "person.circle.fill")
                                 .foregroundStyle(.blue)
@@ -242,29 +335,22 @@ struct MessageDetailView: View {
             .padding(.bottom, 12)
         }
         .environment(\.openURL, OpenURLAction { url in
-            if openingOnWatch {
-                return .systemAction
-            }
             guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
                 return .systemAction
             }
-            handleURL(url)
+            // Offer the web link to the phone (Handoff) and ask whether to open it here instead.
+            tappedURL = url
+            PhoneLinkManager.shared.openOnPhone(url)
+            showOpenAlert = true
             return .handled
         })
         .alert("Odkaz zprávy", isPresented: $showOpenAlert) {
             Button("Otevřít na hodinkách") {
                 if let url = tappedURL {
-                    openingOnWatch = true
                     systemOpenURL(url)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                        openingOnWatch = false
-                    }
                 }
-                stopHandoff()
             }
-            Button("Zavřít", role: .cancel) {
-                stopHandoff()
-            }
+            Button("Zavřít", role: .cancel) {}
         } message: {
             if let url = tappedURL {
                 Text("\(url.host ?? url.absoluteString)\n\nPro otevření na iPhonu otevřete přepínač aplikací (přejetím zdola nahoru) a dole klepněte na Safari banner.")
@@ -285,15 +371,6 @@ struct MessageDetailView: View {
     private func stopHandoff() {
         tappedURL = nil
         PhoneLinkManager.shared.stopHandoff()
-    }
-
-    private func handleURL(_ url: URL) {
-        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
-            return
-        }
-        tappedURL = url
-        PhoneLinkManager.shared.openOnPhone(url)
-        showOpenAlert = true
     }
 }
 

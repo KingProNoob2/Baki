@@ -3,82 +3,74 @@ import SwiftUI
 
 /// Rozvrh: one day or the whole week in the list column, the selected lesson in the detail column.
 struct MacTimetableView: View {
-    private enum Mode: String, CaseIterable, Identifiable {
-        case day = "Den"
-        case week = "Týden"
-        case calendar = "Kalendář"
-
-        var id: Self { self }
-
-        var systemImage: String {
-            switch self {
-            case .day: return "calendar.day.timeline.left"
-            case .week: return "calendar"
-            case .calendar: return "calendar.badge.clock"
-            }
-        }
-    }
-
-    @Environment(MacDetailModel.self) private var detail
-    @State private var mode: Mode = SavedMode.load("timetable", default: .day)
+    @State private var store = TimetableStore()
+    @State private var mode: TimetableMode = SavedMode.load("timetable", default: .day)
     @State private var weekOffset = TimetableLogic.todayWeekOffset
     @State private var selectedWeekday = TimetableLogic.todayWeekday
-    @State private var weeks: [Int: TimetableResponse] = TimetableLogic.initialWeeks()
-    @State private var loadedWeeks: Set<Int> = []
-    @State private var failedWeeks: Set<Int> = []
+    @State private var liveHourHeight: CGFloat?
     @State private var reloadToken = 0
+    /// A `TimetableLogic.lessonRowID`.
     @State private var selection: String?
 
-    private var days: [Day] { weeks[weekOffset]?.days ?? [] }
+    private var days: [Day] { store.weeks[weekOffset]?.days ?? [] }
 
     private var currentDay: Day? {
         days.first { $0.dayOfWeek == selectedWeekday } ?? days.first
     }
 
+    private var activeTimetable: TimetableResponse? {
+        mode == .permanent ? store.permanent.value : store.weeks[weekOffset]
+    }
+
     private var isShowingToday: Bool {
-        weekOffset == TimetableLogic.todayWeekOffset
-            && (mode == .week || selectedWeekday == TimetableLogic.todayWeekday)
+        mode == .permanent || (weekOffset == TimetableLogic.todayWeekOffset
+            && (mode == .week || selectedWeekday == TimetableLogic.todayWeekday))
     }
 
     var body: some View {
         TimelineView(.everyMinute) { context in
             content(now: context.date)
         }
-        .macScreen(title: "Rozvrh") {
-            MacScreenHeader(title: "Rozvrh", subtitle: TimetableLogic.weekRangeText(for: weekOffset)) {
-                if !isShowingToday {
-                    Button("Dnes", systemImage: "arrow.uturn.backward") { goToToday() }
-                        .buttonStyle(.glass)
-                        .controlSize(.regular)
-                }
+        .macScreen(
+            title: "Rozvrh",
+            subtitle: mode == .permanent ? "Stálý rozvrh" : TimetableLogic.weekRangeText(for: weekOffset)
+        ) {
+            if !isShowingToday {
+                Button("Dnes", systemImage: "arrow.uturn.backward") { goToToday() }
+                    .buttonStyle(.glass)
+                    .controlSize(.regular)
             }
         }
         .toolbar {
             // Week arrows on the left, the day switcher centred in the column, the view menu on the right.
-            ToolbarItemGroup {
-                Button("Předchozí týden", systemImage: "chevron.left") { changeWeek(by: -1) }
-                    .disabled(weekOffset <= TimetableLogic.weekRange.lowerBound)
-                Button("Další týden", systemImage: "chevron.right") { changeWeek(by: 1) }
-                    .disabled(weekOffset >= TimetableLogic.weekRange.upperBound)
-            }
-            ToolbarSpacer(.flexible)
-            if mode != .week, !days.isEmpty {
-                ToolbarItem {
-                    Picker("Den", selection: $selectedWeekday) {
-                        ForEach(days) { day in
-                            Text(String(dayName(day).prefix(2)))
-                                .accessibilityLabel(dayName(day))
-                                .tag(day.dayOfWeek)
-                        }
-                    }
-                    .pickerStyle(.segmented)
+            if mode != .permanent {
+                ToolbarItemGroup {
+                    Button("Předchozí týden", systemImage: "chevron.left") { changeWeek(by: -1) }
+                        .disabled(weekOffset <= TimetableLogic.weekRange.lowerBound)
+                    Button("Další týden", systemImage: "chevron.right") { changeWeek(by: 1) }
+                        .disabled(weekOffset >= TimetableLogic.weekRange.upperBound)
                 }
+                ToolbarSpacer(.flexible)
+                if mode != .week, !days.isEmpty {
+                    ToolbarItem {
+                        Picker("Den", selection: $selectedWeekday) {
+                            ForEach(days) { day in
+                                Text(String(day.weekdayName.prefix(2)))
+                                    .accessibilityLabel(day.weekdayName)
+                                    .tag(day.dayOfWeek)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                }
+                ToolbarSpacer(.flexible)
+            } else {
+                ToolbarSpacer(.flexible)
             }
-            ToolbarSpacer(.flexible)
             ToolbarItem {
                 Menu {
                     Picker("Zobrazení", selection: $mode) {
-                        ForEach(Mode.allCases) { mode in
+                        ForEach(TimetableMode.allCases) { mode in
                             Label(mode.rawValue, systemImage: mode.systemImage).tag(mode)
                         }
                     }
@@ -87,75 +79,98 @@ struct MacTimetableView: View {
                 }
             }
         }
-        .onChange(of: mode) { SavedMode.save("timetable", mode) }
-        .onChange(of: selection) { showSelectedLesson() }
+        .onChange(of: mode) {
+            SavedMode.save("timetable", mode)
+            selection = nil
+        }
         .onChange(of: weekOffset) {
             selection = nil
-            detail.reset()
             ensureValidWeekday()
+        }
+        .onChange(of: store.weekVersions[weekOffset]) { ensureValidWeekday() }
+        .macDetail(
+            selection: $selection,
+            reloadTrigger: [store.weekVersions[weekOffset] ?? 0, store.permanent.version]
+        ) { id in
+            activeTimetable
+                .flatMap { TimetableLogic.lesson(rowID: id, in: $0) }
+                .map { LessonDetailView(lesson: $0) }
         }
         .focusedSceneValue(\.refreshAction, RefreshAction { reloadToken &+= 1 })
         .focusedSceneValue(\.timetableCommands, TimetableCommands(
-            previousWeek: weekOffset > TimetableLogic.weekRange.lowerBound ? { changeWeek(by: -1) } : nil,
-            nextWeek: weekOffset < TimetableLogic.weekRange.upperBound ? { changeWeek(by: 1) } : nil,
+            previousWeek: (mode != .permanent && weekOffset > TimetableLogic.weekRange.lowerBound) ? { changeWeek(by: -1) } : nil,
+            nextWeek: (mode != .permanent && weekOffset < TimetableLogic.weekRange.upperBound) ? { changeWeek(by: 1) } : nil,
             today: isShowingToday ? nil : { goToToday() }
         ))
-        .task(id: "\(weekOffset)|\(reloadToken)") {
-            await load(offset: weekOffset)
-            for neighbour in [weekOffset + 1, weekOffset - 1]
-            where TimetableLogic.weekRange.contains(neighbour) && weeks[neighbour] == nil {
-                await load(offset: neighbour)
+        .task(id: "\(weekOffset)|\(reloadToken)") { await store.loadWeek(weekOffset) }
+        .task(id: mode) {
+            if mode == .permanent && store.permanent.value == nil {
+                await store.permanent.load()
+            }
+        }
+        // ⌘R (any token but the initial 0) also refetches the permanent timetable while it's shown.
+        .task(id: reloadToken) {
+            if reloadToken > 0 && mode == .permanent {
+                await store.permanent.load()
             }
         }
     }
 
     @ViewBuilder
     private func content(now: Date) -> some View {
-        let timetable = weeks[weekOffset]
+        if mode == .permanent {
+            let timetable = store.permanent.value
+            let permanentDays = timetable?.days ?? []
 
-        if timetable == nil && !loadedWeeks.contains(weekOffset) {
+            if timetable == nil && store.permanent.isLoading {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if timetable == nil && store.permanent.loadFailed {
+                ContentUnavailableView {
+                    Label("Stálý rozvrh se nepodařilo načíst", systemImage: "exclamationmark.triangle")
+                } actions: {
+                    Button("Zkusit znovu") {
+                        Task { await store.permanent.load() }
+                    }
+                }
+            } else if permanentDays.isEmpty {
+                ContentUnavailableView("Žádný stálý rozvrh", systemImage: "tablecells")
+            } else {
+                lessonList(permanentDays, timetable: timetable, now: now)
+            }
+        } else if store.isLoadingFirstTime(week: weekOffset) {
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if days.isEmpty && failedWeeks.contains(weekOffset) {
+        } else if days.isEmpty && store.failedWeeks.contains(weekOffset) {
             ContentUnavailableView {
                 Label("Rozvrh se nepodařilo načíst", systemImage: "exclamationmark.triangle")
             } actions: {
                 Button("Zkusit znovu") {
-                    failedWeeks.remove(weekOffset)
-                    loadedWeeks.remove(weekOffset)
-                    reloadToken &+= 1
+                    Task { await store.retryWeek(weekOffset) }
                 }
             }
         } else if days.isEmpty {
             ContentUnavailableView("Žádný rozvrh", systemImage: "calendar")
         } else if mode == .calendar {
-            calendarContent(timetable: timetable, now: now)
+            calendarContent(timetable: store.weeks[weekOffset], now: now)
         } else {
-            List(selection: $selection) {
-                switch mode {
-                case .day:
-                    if let day = currentDay {
-                        daySection(day, timetable: timetable, now: now)
-                    }
-                case .week:
-                    ForEach(days) { daySection($0, timetable: timetable, now: now) }
-                case .calendar:
-                    EmptyView()
-                }
-            }
-            .macList()
+            lessonList(mode == .week ? days : currentDay.map { [$0] } ?? [], timetable: store.weeks[weekOffset], now: now)
         }
+    }
+
+    private func lessonList(_ days: [Day], timetable: TimetableResponse?, now: Date) -> some View {
+        List(selection: $selection) {
+            ForEach(days) { daySection($0, timetable: timetable, now: now) }
+        }
+        .macList()
     }
 
     @ViewBuilder
     private func calendarContent(timetable: TimetableResponse?, now: Date) -> some View {
         if let day = currentDay {
-            let selectedAtomID: String? = {
-                guard let selection, selection.hasPrefix(day.date + "|"),
-                      let index = Int(selection.dropFirst(day.date.count + 1)) else { return nil }
-                let lessons = TimetableLogic.lessons(in: day)
-                return lessons.indices.contains(index) ? lessons[index].id : nil
-            }()
+            let selectedLesson = timetable.flatMap { timetable in
+                selection.flatMap { TimetableLogic.lesson(rowID: $0, in: timetable) }
+            }
 
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 8) {
@@ -166,7 +181,8 @@ struct MacTimetableView: View {
                         day: day,
                         timetable: timetable,
                         now: now,
-                        selectedAtomID: selectedAtomID
+                        selectedAtomID: selectedLesson?.day.id == day.id ? selectedLesson?.atom.id : nil,
+                        liveHourHeight: $liveHourHeight
                     ) { event, blockView in
                         Button {
                             selection = event.id
@@ -197,24 +213,17 @@ struct MacTimetableView: View {
                 Text("Volno")
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 6)
-                    .id("\(day.date)|empty")
             }
             ForEach(items) { item in
                 let status = statuses[item.index] ?? .none
-                LessonRow(
-                    atom: item.atom,
-                    subject: timetable?.subject(id: item.atom.subjectId),
-                    room: timetable?.room(id: item.atom.roomId),
-                    hour: timetable?.hour(id: item.atom.hourId),
-                    status: status
-                )
-                .padding(.vertical, 4)
-                .tag(item.id)
-                .listRowBackground(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(isActive(status) ? Color.green.opacity(0.15) : Color.clear)
-                        .padding(.horizontal, 6)
-                )
+                LessonRow(atom: item.atom, timetable: timetable, status: status)
+                    .padding(.vertical, 4)
+                    .tag(item.id)
+                    .listRowBackground(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(status.isActive ? Color.green.opacity(0.15) : Color.clear)
+                            .padding(.horizontal, 6)
+                    )
             }
         } header: {
             dayHeader(day)
@@ -228,28 +237,21 @@ struct MacTimetableView: View {
 
     private func dayHeader(_ day: Day) -> some View {
         let isToday = TimetableLogic.isToday(day)
-        let date = BakiDate.parse(day.date)
-        let hasChanges = day.atoms.contains { $0.change != nil }
 
         return HStack(spacing: 8) {
-            Text(dayName(day))
+            Text(day.weekdayName)
                 .font(.headline)
                 .foregroundStyle(isToday ? Color.orange : .primary)
-            if let date {
-                Text(TimetableLogic.shortDateFormatter.string(from: date))
+            if let date = day.shortDateText {
+                Text(date)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
             if isToday {
-                Text("Dnes")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.orange)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
-                    .background(Color.orange.opacity(0.18), in: Capsule())
+                TodayBadge(tint: .orange)
             }
             Spacer()
-            if hasChanges {
+            if day.atoms.contains(where: { $0.change != nil }) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
                     .accessibilityLabel("Změna rozvrhu")
@@ -259,45 +261,7 @@ struct MacTimetableView: View {
         .padding(.vertical, 4)
     }
 
-    private func isActive(_ status: LessonStatus) -> Bool {
-        if case .active = status { return true }
-        return false
-    }
-
-    private func dayName(_ day: Day) -> String {
-        BakiDate.weekdayName(dayOfWeek: day.dayOfWeek, date: BakiDate.parse(day.date))
-    }
-
     // MARK: Actions
-
-    private func showSelectedLesson() {
-        guard let selection,
-              let timetable = weeks[weekOffset],
-              let day = days.first(where: { selection.hasPrefix($0.date + "|") }),
-              let index = Int(selection.dropFirst(day.date.count + 1)) else {
-            detail.reset()
-            return
-        }
-
-        let lessons = TimetableLogic.lessons(in: day)
-        guard lessons.indices.contains(index) else {
-            detail.reset()
-            return
-        }
-        let atom = lessons[index]
-
-        detail.show(
-            id: selection,
-            content: AnyView(MacLessonDetail(
-                atom: atom,
-                day: day,
-                subject: timetable.subject(id: atom.subjectId),
-                teacher: timetable.teacher(id: atom.teacherId),
-                room: timetable.room(id: atom.roomId),
-                hour: timetable.hour(id: atom.hourId)
-            ))
-        )
-    }
 
     private func changeWeek(by delta: Int) {
         let target = weekOffset + delta
@@ -313,148 +277,7 @@ struct MacTimetableView: View {
     }
 
     private func ensureValidWeekday() {
-        if !days.isEmpty && !days.contains(where: { $0.dayOfWeek == selectedWeekday }) {
-            selectedWeekday = days[0].dayOfWeek
-        }
-    }
-
-    private func load(offset: Int) async {
-        let updatesCache = offset == TimetableLogic.todayWeekOffset
-        let date = offset == 0 ? nil : TimetableLogic.weekInterval(for: offset)?.start
-        do {
-            let response = try await BakiClient.shared.fetchTimetable(date: date, updatesCache: updatesCache)
-            guard !Task.isCancelled else { return }
-            weeks[offset] = response
-            failedWeeks.remove(offset)
-            loadedWeeks.insert(offset)
-            if offset == weekOffset {
-                ensureValidWeekday()
-                if selection != nil {
-                    showSelectedLesson()
-                }
-            }
-        } catch is CancellationError {
-            return
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            return
-        } catch {
-            guard !Task.isCancelled else { return }
-            if weeks[offset] == nil {
-                failedWeeks.insert(offset)
-            }
-            loadedWeeks.insert(offset)
-        }
-    }
-}
-
-/// Detail column for a single lesson.
-struct MacLessonDetail: View {
-    let atom: Atom
-    let day: Day
-    let subject: Subject?
-    let teacher: Teacher?
-    let room: Room?
-    let hour: Hour?
-
-    private var subjectName: String {
-        let name = subject?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let abbrev = subject?.abbrev.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !name.isEmpty { return name }
-        if !abbrev.isEmpty { return abbrev }
-        return "Hodina"
-    }
-
-    private var dayLine: String {
-        let date = BakiDate.parse(day.date)
-        let title = BakiDate.weekdayName(dayOfWeek: day.dayOfWeek, date: date)
-        guard date != nil else { return title }
-        return "\(title), \(BakiDate.formatCzechDate(day.date))"
-    }
-
-    private var timeRange: String? {
-        guard let hour, !hour.beginTime.isEmpty, !hour.endTime.isEmpty else { return nil }
-        return "\(hour.beginTime) – \(hour.endTime)"
-    }
-
-    private var tint: Color {
-        if atom.isCancelled { return .gray }
-        return atom.change != nil ? .orange : .blue
-    }
-
-    var body: some View {
-        MacDetailForm {
-            Section {
-                MacHero(title: subjectName, subtitle: timeRange) {
-                    MacTile(tint: tint) {
-                        VStack(spacing: 0) {
-                            Text(hour.map { $0.caption.isEmpty ? "–" : $0.caption } ?? "–")
-                                .font(.system(size: 42, weight: .bold, design: .rounded).monospacedDigit())
-                            Text("hodina")
-                                .font(.caption.weight(.semibold))
-                        }
-                    }
-                }
-            }
-
-            if let change = atom.change {
-                Section {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(atom.isCancelled ? "Hodina odpadá" : change.displayTypeName)
-                                .font(.headline)
-                            if !change.displayDescription.isEmpty {
-                                Text(change.displayDescription)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                    }
-                }
-            }
-
-            Section("Podrobnosti") {
-                LabeledContent {
-                    Text(dayLine)
-                } label: {
-                    Label("Den", systemImage: "calendar")
-                }
-
-                if let timeRange {
-                    LabeledContent {
-                        Text(timeRange)
-                    } label: {
-                        Label("Čas", systemImage: "clock")
-                    }
-                }
-
-                if let room = room?.displayName {
-                    LabeledContent {
-                        Text(room)
-                    } label: {
-                        Label("Místnost", systemImage: "mappin.and.ellipse")
-                    }
-                }
-
-                if let teacher = teacher?.name {
-                    LabeledContent {
-                        Text(teacher)
-                    } label: {
-                        Label("Vyučující", systemImage: "person")
-                    }
-                }
-            }
-
-            if let theme = atom.theme?.trimmingCharacters(in: .whitespacesAndNewlines), !theme.isEmpty {
-                Section("Téma") {
-                    Text(theme)
-                        .textSelection(.enabled)
-                }
-            }
-        }
-        .navigationTitle(subjectName)
+        selectedWeekday = TimetableLogic.weekday(selectedWeekday, in: days)
     }
 }
 #endif
