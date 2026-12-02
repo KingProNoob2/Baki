@@ -955,11 +955,10 @@ struct Overview: View {
                     }
                 }
             } else if homeworkStore.hasResult {
-                cardLink {
-                    HomeworkScreen()
-                } card: {
+                NavigationLink(value: WatchScreen.homework) {
                     OverviewHomeworkDoneCardView()
                 }
+                .buttonStyle(.plain)
             } else if isLoading {
                 HomeworksCarouselSkeleton()
             }
@@ -1179,9 +1178,8 @@ struct Overview: View {
                                     .foregroundStyle(.secondary)
                             }
 
-                            NavigationLink("Menu") {
-                                MainScreen()
-                            } .tint(.blue)
+                            NavigationLink("Menu", value: WatchScreen.menu)
+                                .tint(.blue)
 
                             HStack(spacing: 14) {
                                 Button {

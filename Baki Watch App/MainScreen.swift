@@ -21,6 +21,7 @@ struct RootView: View {
 
                 case .authenticated:
                     Overview()
+                        .navigationDestination(for: WatchScreen.self) { $0.view }
 
                 case .unauthenticated:
                     SchoolSelectScreen()
@@ -47,6 +48,24 @@ struct RootView: View {
     }
 }
 
+/// The watch's full screens, opened by value. A `NavigationLink` with a destination closure builds
+/// its screen — which reads and decodes its cache — every time the linking view redraws; opening by
+/// value builds a screen only when it is actually pushed.
+enum WatchScreen: Hashable {
+    case menu, marks, timetable, komens, homework
+
+    @ViewBuilder
+    var view: some View {
+        switch self {
+        case .menu: MainScreen()
+        case .marks: MarksScreen()
+        case .timetable: TimetableScreen()
+        case .komens: KomensScreen()
+        case .homework: HomeworkScreen()
+        }
+    }
+}
+
 struct MainScreen: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showingSignOutConfirmation = false
@@ -56,18 +75,14 @@ struct MainScreen: View {
     var body: some View {
         ScrollView {
             LazyVGrid(columns: columns, spacing: 5) {
-                NavigationLink("Známky") {
-                    MarksScreen()
-                } .tint(.blue)
-                NavigationLink("Rozvrh") {
-                    TimetableScreen()
-                } .tint(.orange)
-                NavigationLink("Komens") {
-                    KomensScreen()
-                } .tint(.red)
-                NavigationLink("Úkoly") {
-                    HomeworkScreen()
-                } .tint(.green)
+                NavigationLink("Známky", value: WatchScreen.marks)
+                    .tint(.blue)
+                NavigationLink("Rozvrh", value: WatchScreen.timetable)
+                    .tint(.orange)
+                NavigationLink("Komens", value: WatchScreen.komens)
+                    .tint(.red)
+                NavigationLink("Úkoly", value: WatchScreen.homework)
+                    .tint(.green)
             }
             .padding(.top, 60)
 
@@ -106,5 +121,6 @@ struct MainScreen: View {
 #Preview {
     NavigationStack {
         MainScreen()
+            .navigationDestination(for: WatchScreen.self) { $0.view }
     }
 }

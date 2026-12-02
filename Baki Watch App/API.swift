@@ -320,19 +320,27 @@ final class BakiClient {
         return "timetable_\(BakiDate.string(from: weekStart))"
     }
 
+    /// The cached timetable for the week containing `date`: its own cache entry, else the shared copy
+    /// kept for the complication if that happens to be the same week.
     func cachedTimetable(for date: Date = Date()) -> TimetableResponse? {
-        guard CredentialStorage.hasValidSession else { return nil }
-        let key = timetableCacheKey(for: date)
-        if let data = APICache.shared.data(forKey: key),
-           let decoded = try? JSONDecoder().decode(TimetableResponse.self, from: data) {
-            return decoded
-        }
-        if let week = BakiDate.mondayFirstCalendar.dateInterval(of: .weekOfYear, for: date),
-           let cached = CredentialStorage.cachedTimetable,
-           cached.days.contains(where: { guard let d = BakiDate.parse($0.date) else { return false }; return d >= week.start && d < week.end }) {
-            return cached
-        }
-        return nil
+        cachedTimetableWeek(for: date) ?? sharedTimetable(ifCovering: date, shared: CredentialStorage.cachedTimetable)
+    }
+
+    /// Only the week's own cache entry, without the shared-copy fallback.
+    func cachedTimetableWeek(for date: Date) -> TimetableResponse? {
+        guard CredentialStorage.hasValidSession,
+              let data = APICache.shared.data(forKey: timetableCacheKey(for: date)) else { return nil }
+        return try? JSONDecoder().decode(TimetableResponse.self, from: data)
+    }
+
+    /// `shared` if the user is signed in and it covers the week containing `date`.
+    func sharedTimetable(ifCovering date: Date, shared: TimetableResponse?) -> TimetableResponse? {
+        guard CredentialStorage.hasValidSession,
+              let shared,
+              let week = BakiDate.mondayFirstCalendar.dateInterval(of: .weekOfYear, for: date),
+              shared.days.contains(where: { guard let d = BakiDate.parse($0.date) else { return false }; return d >= week.start && d < week.end })
+        else { return nil }
+        return shared
     }
 
     func fetchTimetable(date: Date? = nil, updatesCache: Bool = true) async throws -> TimetableResponse {

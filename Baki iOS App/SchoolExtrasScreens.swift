@@ -802,6 +802,10 @@ struct ClassFundScreen: View {
                 }
             }
         }
+        // Before the sheet, so the payment sheet doesn't inherit pull-to-refresh.
+        .refreshable {
+            await store.load()
+        }
         .sheet(isPresented: $showingDeposit) {
             if let paymentInfo = store.paymentInfo {
                 NavigationStack {
@@ -810,9 +814,6 @@ struct ClassFundScreen: View {
             }
         }
         .task {
-            await store.load()
-        }
-        .refreshable {
             await store.load()
         }
     }

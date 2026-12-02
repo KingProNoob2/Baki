@@ -15,6 +15,10 @@ struct TimetableScreen: View {
 
     private static let weekRange = -10...10
 
+    /// The screen ignores the bottom safe area (so the week pager runs to the edge), which leaves the
+    /// lists no room to scroll their last row up past the display's rounded corner.
+    private static let bottomScrollMargin: CGFloat = 28
+
     @AppStorage("savedMode_timetable") private var storedMode: String = Mode.day.rawValue
     @State private var weekOffset = Self.todayWeekOffset
     @State private var weeks: [Int: TimetableResponse] = Self.initialWeeks()
@@ -125,6 +129,7 @@ struct TimetableScreen: View {
                     }
                 }
                 .padding(.top, 55)
+                .contentMargins(.bottom, Self.bottomScrollMargin, for: .scrollContent)
             }
         }
     }
@@ -308,6 +313,7 @@ struct TimetableScreen: View {
                     }
                 }
                 .padding(.top, 55)
+                .contentMargins(.bottom, Self.bottomScrollMargin, for: .scrollContent)
             }
         }
         .ignoresSafeArea(edges: .top)
@@ -501,10 +507,18 @@ struct TimetableScreen: View {
 
     private static func initialWeeks() -> [Int: TimetableResponse] {
         var result: [Int: TimetableResponse] = [:]
+        // The shared copy is decoded at most once instead of once per week without its own cache.
+        var shared: TimetableResponse??
         for offset in weekRange {
-            guard let week = weekInterval(for: offset),
-                  let cached = BakiClient.shared.cachedTimetable(for: week.start) else { continue }
-            result[offset] = cached
+            guard let week = weekInterval(for: offset) else { continue }
+            if let cached = BakiClient.shared.cachedTimetableWeek(for: week.start) {
+                result[offset] = cached
+                continue
+            }
+            if shared == nil { shared = .some(CredentialStorage.cachedTimetable) }
+            if let fallback = BakiClient.shared.sharedTimetable(ifCovering: week.start, shared: shared ?? nil) {
+                result[offset] = fallback
+            }
         }
         return result
     }

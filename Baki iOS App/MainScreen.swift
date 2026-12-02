@@ -587,14 +587,15 @@ struct UserProfileScreen: View {
 
     private var profileList: some View {
         let name = user?.displayName.nonEmptyTrimmed
-        let roleText = user?.displayUserType ?? ""
-        let subtitleParts = [roleText.isEmpty ? nil : roleText.capitalizedFirst, user?.className]
-            .compactMap { $0 }
-            .filter { !$0.isEmpty }
-        let school = user?.schoolName ?? CredentialStorage.schoolHost
-        let username = CredentialStorage.username.trimmingCharacters(in: .whitespacesAndNewlines)
-        let semester = user?.actualSemester
-        let modules = user?.activeModules ?? []
+        let subtitle = [
+            user?.displayUserType?.capitalizedFirst,
+            user?.className,
+            user?.studyYear.flatMap { $0 > 0 ? "\($0). ročník" : nil },
+        ]
+        .compactMap { $0?.nonEmptyTrimmed }
+        .joined(separator: " · ")
+        let host = CredentialStorage.schoolHost.nonEmptyTrimmed
+        let schoolName = user?.schoolName
 
         return GroupedList {
             Section {
@@ -607,141 +608,69 @@ struct UserProfileScreen: View {
                         Text(name ?? "Účet")
                             .font(.title2.bold())
                             .multilineTextAlignment(.center)
-                        if !subtitleParts.isEmpty {
-                            Text(subtitleParts.joined(separator: " · "))
+                        if !subtitle.isEmpty {
+                            Text(subtitle)
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
                         }
+                    }
+
+                    if let isAtSchool {
+                        TagCapsule(
+                            text: isAtSchool ? "Ve škole" : "Mimo školu",
+                            tint: isAtSchool ? .green : nil
+                        )
+                        .padding(.top, 2)
                     }
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
+                .listRowBackground(Color.clear)
             }
 
-            Section("Informace o účtu") {
-                if let isAtSchool {
-                    LabeledContent {
-                        Label(
-                            isAtSchool ? "Ve škole" : "Mimo školu",
-                            systemImage: isAtSchool ? "checkmark.circle.fill" : "circle"
-                        )
-                        .foregroundStyle(isAtSchool ? .green : .secondary)
-                    } label: {
-                        Label("Přítomnost ve škole", systemImage: "sensor.tag.radiowaves.forward")
-                    }
-                }
-
-                if let fullName = user?.trimmedFullName {
-                    LabeledContent {
-                        Text(fullName)
-                            .multilineTextAlignment(.trailing)
-                    } label: {
-                        Label("Celé jméno", systemImage: "person")
-                    }
-                }
-
-                if !roleText.isEmpty {
-                    LabeledContent {
-                        Text(roleText.capitalizedFirst)
-                    } label: {
-                        Label("Role", systemImage: "person.badge.key")
-                    }
-                }
-
-                if let className = user?.fullClassName {
-                    LabeledContent {
-                        Text(className)
-                    } label: {
-                        Label("Třída", systemImage: "person.3")
-                    }
-                }
-
-                if let studyYear = user?.studyYear, studyYear > 0 {
-                    LabeledContent {
-                        Text("\(studyYear). ročník")
-                    } label: {
-                        Label("Ročník studia", systemImage: "graduationcap")
-                    }
-                }
-
-                if !school.isEmpty {
-                    LabeledContent {
-                        Text(school)
-                            .multilineTextAlignment(.trailing)
-                    } label: {
-                        Label("Škola", systemImage: "building.columns")
-                    }
-                }
-
-                if let schoolType = user?.trimmedSchoolType {
-                    LabeledContent {
-                        Text(schoolType)
-                            .multilineTextAlignment(.trailing)
-                    } label: {
-                        Label("Typ školy", systemImage: "book.closed")
-                    }
-                }
-
-                if !username.isEmpty {
-                    LabeledContent {
-                        Text(username)
-                            .textSelection(.enabled)
-                    } label: {
-                        Label("Uživatelské jméno", systemImage: "at")
-                    }
-                }
-
-                if let uid = user?.trimmedUserUID {
-                    LabeledContent {
-                        Text(uid)
-                            .font(.callout.monospaced())
-                            .textSelection(.enabled)
-                    } label: {
-                        Label("UID uživatele", systemImage: "number")
-                    }
-                }
-            }
-
-            if let semester, semester.displayTitle != nil || semester.dateRangeText != nil {
-                Section("Aktuální pololetí") {
-                    if let title = semester.displayTitle {
-                        LabeledContent {
-                            Text(title)
-                        } label: {
-                            Label("Pololetí", systemImage: "calendar")
-                        }
-                    }
-
-                    if let range = semester.dateRangeText {
-                        LabeledContent {
-                            Text(range)
-                        } label: {
-                            Label("Období", systemImage: "calendar.badge.clock")
-                        }
-                    }
-                }
-            }
-
-            if !modules.isEmpty {
-                Section("Povolené moduly (\(modules.count))") {
-                    ForEach(modules) { module in
-                        DisclosureGroup {
-                            ForEach(module.rights, id: \.self) { right in
-                                Text(right)
-                                    .font(.footnote.monospaced())
+            if schoolName != nil || host != nil {
+                Section("Škola") {
+                    HStack(spacing: 12) {
+                        Image(systemName: "building.columns")
+                            .font(.title3)
+                            .foregroundStyle(.tint)
+                            .frame(width: 32)
+                        VStack(alignment: .leading, spacing: BakiRowStyle.lineSpacing) {
+                            Text(schoolName ?? host ?? "")
+                                .font(.headline)
+                            if let host, schoolName != nil {
+                                Text(host)
+                                    .font(.subheadline)
                                     .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
                             }
-                        } label: {
-                            HStack {
-                                Label(module.displayName, systemImage: module.systemImage)
-                                Spacer()
-                                Text("\(module.rights.count)")
-                                    .font(.caption.weight(.semibold).monospacedDigit())
+                            if let schoolType = user?.trimmedSchoolType {
+                                Text(schoolType)
+                                    .font(.footnote)
                                     .foregroundStyle(.secondary)
                             }
                         }
                     }
+                    .bakiRow()
+                }
+            }
+
+            if let semester = user?.actualSemester, let title = semester.displayTitle {
+                Section("Pololetí") {
+                    SemesterProgressRow(semester: semester, title: title)
+                }
+            }
+
+            if let user {
+                Section {
+                    NavigationLink {
+                        AccountDetailsScreen(user: user)
+                    } label: {
+                        Label("Podrobnosti účtu", systemImage: "info.circle")
+                            .bakiRowSeparator()
+                    }
+                } footer: {
+                    Text("Přihlašovací údaje, identifikátor a moduly, ke kterým má účet přístup.")
                 }
             }
         }
@@ -766,6 +695,125 @@ struct UserProfileScreen: View {
         if let presence = try? await presenceTask, !Task.isCancelled {
             isAtSchool = presence
         }
+    }
+}
+
+/// The current semester with how much of it is left.
+private struct SemesterProgressRow: View {
+    let semester: UserActualSemester
+    let title: String
+
+    var body: some View {
+        let start = BakiDate.parse(semester.from)
+        let end = BakiDate.parse(semester.to)
+
+        VStack(alignment: .leading, spacing: BakiRowStyle.lineSpacing) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(title)
+                    .font(.headline)
+                Spacer(minLength: 8)
+                if let remaining = Self.remainingText(until: end) {
+                    Text(remaining)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let range = semester.dateRangeText {
+                Text(range)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            if let start, let end, end > start {
+                let progress = Date().timeIntervalSince(start) / end.timeIntervalSince(start)
+                ProgressView(value: min(max(progress, 0), 1))
+                    .tint(.accentColor)
+                    .padding(.top, 4)
+            }
+        }
+        .bakiRow()
+    }
+
+    private static func remainingText(until end: Date?) -> String? {
+        guard let end else { return nil }
+        let calendar = Calendar.current
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: Date()), to: calendar.startOfDay(for: end)).day ?? 0
+        switch days {
+        case ..<0: return "Skončilo"
+        case 0: return "Končí dnes"
+        case 1: return "Zbývá 1 den"
+        case 2...4: return "Zbývají \(days) dny"
+        default: return "Zbývá \(days) dní"
+        }
+    }
+}
+
+/// The technical side of the account, kept off the main account page.
+private struct AccountDetailsScreen: View {
+    let user: UserInfo
+
+    var body: some View {
+        let username = CredentialStorage.username.nonEmptyTrimmed
+        let modules = user.activeModules
+
+        GroupedList {
+            Section("Přihlášení") {
+                if let username {
+                    LabeledContent {
+                        Text(username)
+                            .textSelection(.enabled)
+                    } label: {
+                        Label("Uživatelské jméno", systemImage: "at")
+                    }
+                }
+                if let fullName = user.trimmedFullName {
+                    LabeledContent {
+                        Text(fullName)
+                            .multilineTextAlignment(.trailing)
+                    } label: {
+                        Label("Jméno v Bakalářích", systemImage: "person")
+                    }
+                }
+                if let uid = user.trimmedUserUID {
+                    LabeledContent {
+                        Text(uid)
+                            .font(.callout.monospaced())
+                            .textSelection(.enabled)
+                    } label: {
+                        Label("UID uživatele", systemImage: "number")
+                    }
+                }
+            }
+
+            if !modules.isEmpty {
+                Section {
+                    ForEach(modules) { module in
+                        DisclosureGroup {
+                            ForEach(module.rights, id: \.self) { right in
+                                Text(right)
+                                    .font(.footnote.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        } label: {
+                            HStack {
+                                Label(module.displayName, systemImage: module.systemImage)
+                                Spacer()
+                                Text("\(module.rights.count)")
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Povolené moduly (\(modules.count))")
+                } footer: {
+                    Text("Čísla udávají počet oprávnění, která škola účtu v daném modulu povolila.")
+                }
+            }
+        }
+        .groupedList()
+        .navigationTitle("Podrobnosti účtu")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 #endif

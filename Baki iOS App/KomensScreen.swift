@@ -155,11 +155,11 @@ final class MessagesStore {
         source.showsConcepts ? concepts.isEmpty : messages.isEmpty
     }
 
-    /// Messages matching the search text in sender, title or body.
+    /// Messages matching the search text in sender (recipient when sent), title or body.
     func messages(matching query: String) -> [KomensMessage] {
         guard let query = query.nonEmptyTrimmed else { return messages }
         return messages.filter { message in
-            [message.senderName, message.title, message.plainText]
+            [message.counterpartName, message.title, message.plainText]
                 .contains { $0?.localizedStandardContains(query) == true }
         }
     }
@@ -359,16 +359,15 @@ struct MessagesScreen: View {
             }
         }
         .sheet(isPresented: $showingCompose) {
-            ComposeMessageView()
+            ComposeMessageView {
+                Task { await store.load() }
+            }
         }
         .onChange(of: source) {
             selectedMessageID = nil
             selectedConceptID = nil
         }
         .task(id: source) {
-            await store.load()
-        }
-        .refreshable {
             await store.load()
         }
     }
@@ -403,6 +402,11 @@ struct MessagesScreen: View {
             }
         }
         .groupedList()
+        // On the list itself, not the screen: the refresh action is inherited through the
+        // environment, so it would also make the compose sheet and pushed messages pull-to-refresh.
+        .refreshable {
+            await store.load()
+        }
     }
 
     @ViewBuilder
@@ -505,8 +509,8 @@ struct MessagesScreen: View {
     private func messageRow(_ message: KomensMessage) -> some View {
         VStack(alignment: .leading, spacing: BakiRowStyle.lineSpacing) {
             HStack {
-                if let sender = message.senderName {
-                    Text(sender)
+                if let name = message.counterpartName {
+                    Text(name)
                         .font(.headline)
                         .lineLimit(1)
                 }
@@ -530,10 +534,16 @@ struct MessagesScreen: View {
                     .lineLimit(1)
             }
 
-            if let date = message.effectiveDateString {
-                Text(BakiDate.formatDisplayDate(date))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                if let date = message.effectiveDateString {
+                    Text(BakiDate.formatDisplayDate(date))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                if let status = message.sentReadStatus {
+                    SentReadLabel(status: status)
+                }
             }
         }
         .bakiRow()
@@ -583,7 +593,8 @@ struct MessageDetailView: View {
     }
 
     private var title: String { message.title?.nonEmptyTrimmed ?? "Zpráva" }
-    private var sender: String? { message.senderName }
+    /// The recipient of a sent message, else the sender.
+    private var counterpart: String? { message.counterpartName }
 
     var body: some View {
         let plainText = message.plainText
@@ -596,16 +607,25 @@ struct MessageDetailView: View {
                     .textSelection(.enabled)
 
                 HStack(spacing: 12) {
-                    SenderAvatar(name: sender)
+                    SenderAvatar(name: counterpart)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(sender ?? "Neznámý odesílatel")
+                        if message.isSent {
+                            Text("Komu")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(counterpart ?? (message.isSent ? "Neznámý příjemce" : "Neznámý odesílatel"))
                             .font(.headline)
                             .lineLimit(2)
                         if let dateStr = message.effectiveDateString {
                             Text(BakiDate.formatDisplayDate(dateStr))
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
+                        }
+                        if let status = message.sentReadStatus {
+                            SentReadLabel(status: status, font: .subheadline.weight(.medium))
+                                .padding(.top, 2)
                         }
                     }
                 }
@@ -688,7 +708,7 @@ struct MessageDetailView: View {
             }
         }
         .sheet(isPresented: $showingReply) {
-            ReplyView(message: message, recipientName: sender)
+            ReplyView(message: message, recipientName: counterpart)
         }
     }
 
@@ -871,6 +891,23 @@ private struct AttachmentRow: View {
     }
 }
 
+/// Whether the recipients have read a sent message: green once everyone has, else secondary.
+struct SentReadLabel: View {
+    let status: KomensMessage.SentReadStatus
+    var font: Font = .footnote.weight(.medium)
+
+    var body: some View {
+        // Plain HStack: a Label inside a List row gets the wide list icon column.
+        HStack(spacing: 4) {
+            Image(systemName: status.systemImage)
+            Text(status.title)
+        }
+        .font(font)
+        .foregroundStyle(status.isFullyRead ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary))
+        .accessibilityElement(children: .combine)
+    }
+}
+
 struct SenderAvatar: View {
     let name: String?
 
@@ -1012,6 +1049,9 @@ func cleanHTML(_ html: String, preserveLinks: Bool = false) -> String {
 }
 
 struct ComposeMessageView: View {
+    /// Called after the message was sent, e.g. to refresh the sent folder.
+    var onSent: (() -> Void)? = nil
+
     @Environment(\.dismiss) private var dismiss
 
     @State private var types: [KomensMessageTypeOption] = []
@@ -1032,7 +1072,7 @@ struct ComposeMessageView: View {
     @State private var absenceTo = Calendar.current.startOfDay(for: Date())
 
     @State private var isSending = false
-    @State private var sendFailed = false
+    @State private var sendError: String?
     @State private var showingDiscardConfirmation = false
 
     private var messageType: KomensMessageTypeOption? {
@@ -1050,9 +1090,16 @@ struct ComposeMessageView: View {
     private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var trimmedText: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    /// The chosen recipients that still exist in the current recipient list (it can change when the
+    /// message types reload), in the list's order.
+    private var validRecipients: [String] {
+        guard let recipientType, recipientType.selection != .none else { return [] }
+        return recipientType.recipients.map(\.id).filter(selectedRecipients.contains)
+    }
+
     private var hasRecipients: Bool {
         guard let recipientType else { return false }
-        return recipientType.selection == .none || !selectedRecipients.isEmpty
+        return recipientType.selection == .none || !validRecipients.isEmpty
     }
 
     private var canSend: Bool {
@@ -1094,6 +1141,7 @@ struct ComposeMessageView: View {
                             dismiss()
                         }
                     }
+                    .disabled(isSending)
                     .confirmationDialog("Zahodit zprávu?", isPresented: $showingDiscardConfirmation, titleVisibility: .visible) {
                         Button("Zahodit", role: .destructive) { dismiss() }
                         Button("Pokračovat v psaní", role: .cancel) {}
@@ -1110,13 +1158,13 @@ struct ComposeMessageView: View {
                     }
                 }
             }
-            .alert("Zprávu se nepodařilo odeslat", isPresented: $sendFailed) {
+            .alert("Zprávu se nepodařilo odeslat", isPresented: isShowing($sendError)) {
                 Button("OK", role: .cancel) {}
             } message: {
-                Text("Zkuste to prosím znovu.")
+                Text(sendError ?? "")
             }
         }
-        .interactiveDismissDisabled(isDirty)
+        .interactiveDismissDisabled(isDirty || isSending)
         .duoPrefersToolbarCompression()
         .task { await loadTypes() }
     }
@@ -1193,6 +1241,7 @@ struct ComposeMessageView: View {
                 }
             }
         }
+        .disabled(isSending)
         .onChange(of: selectedTypeID) {
             let nextID = messageType?.recipientsTypes.first?.id
             if selectedRecipientTypeID == nextID {
@@ -1254,22 +1303,29 @@ struct ComposeMessageView: View {
 
     /// Shows the available message types, preselecting the first one (and its first recipient type)
     /// unless the user already picked one.
+    /// A reload keeps the user's choices when they still exist and falls back to the defaults when
+    /// the chosen type or recipient type is gone.
     private func show(_ newTypes: [KomensMessageTypeOption]) {
         types = newTypes
-        guard selectedTypeID == nil else { return }
-        selectedTypeID = types.first?.id
-        selectedRecipientTypeID = types.first?.recipientsTypes.first?.id
-        applyDefaultRecipients()
+        guard let messageType else {
+            selectedTypeID = types.first?.id
+            selectedRecipientTypeID = types.first?.recipientsTypes.first?.id
+            applyDefaultRecipients()
+            return
+        }
+        if recipientType == nil {
+            selectedRecipientTypeID = messageType.recipientsTypes.first?.id
+            applyDefaultRecipients()
+        }
     }
 
     private func send() async {
-        guard let messageType, let recipientType else { return }
+        // Re-checked here: a quick double tap can start two sends before the button turns into a spinner.
+        guard canSend, let messageType, let recipientType else { return }
         isSending = true
         defer { isSending = false }
 
-        let recipients = recipientType.selection == .none
-            ? []
-            : recipientType.recipients.map(\.id).filter(selectedRecipients.contains)
+        let recipients = validRecipients
 
         let message = NewKomensMessage(
             messageType: messageType.abbreviation,
@@ -1287,11 +1343,42 @@ struct ComposeMessageView: View {
 
         do {
             try await BakiClient.shared.sendMessage(message)
+            onSent?()
             dismiss()
         } catch {
-            sendFailed = true
+            guard !error.isCancellation else { return }
+            sendError = KomensSendFailure.message(for: error)
         }
     }
+}
+
+/// Explains why sending a Komens message failed.
+enum KomensSendFailure {
+    static func message(for error: Error) -> String {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .dataNotAllowed:
+                return "Nejste připojeni k internetu. Zpráva nebyla odeslána."
+            case .timedOut, .networkConnectionLost:
+                // The server may have received it before the connection dropped.
+                return "Spojení se přerušilo. Zpráva možná přesto odešla – než ji pošlete znovu, zkontrolujte složku Odeslané."
+            default:
+                break
+            }
+        }
+        if case APIError.serverError(_, let serverMessage?) = error {
+            return serverMessage
+        }
+        if case APIError.unauthorized = error {
+            return "Přihlášení vypršelo. Přihlaste se prosím znovu."
+        }
+        return "Zkuste to prosím znovu."
+    }
+}
+
+/// Presents an alert while the optional value is set and clears it when dismissed.
+private func isShowing<Value>(_ value: Binding<Value?>) -> Binding<Bool> {
+    Binding(get: { value.wrappedValue != nil }, set: { if !$0 { value.wrappedValue = nil } })
 }
 
 extension ComposeMessageView {
@@ -1371,7 +1458,8 @@ struct ReplyView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
     @State private var isSending = false
-    @State private var sendFailed = false
+    @State private var sendError: String?
+    @State private var showingDiscardConfirmation = false
 
     private var subject: String {
         guard let original = message.title?.nonEmptyTrimmed else { return "Re: zpráva" }
@@ -1392,11 +1480,23 @@ struct ReplyView: View {
                         .lineLimit(8, reservesSpace: true)
                 }
             }
+            .disabled(isSending)
             .navigationTitle("Odpověď")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Zrušit", systemImage: "xmark") { dismiss() }
+                    Button("Zrušit", systemImage: "xmark") {
+                        if trimmedText.isEmpty {
+                            dismiss()
+                        } else {
+                            showingDiscardConfirmation = true
+                        }
+                    }
+                    .disabled(isSending)
+                    .confirmationDialog("Zahodit odpověď?", isPresented: $showingDiscardConfirmation, titleVisibility: .visible) {
+                        Button("Zahodit", role: .destructive) { dismiss() }
+                        Button("Pokračovat v psaní", role: .cancel) {}
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if isSending {
@@ -1409,17 +1509,19 @@ struct ReplyView: View {
                     }
                 }
             }
-            .alert("Odpověď se nepodařilo odeslat", isPresented: $sendFailed) {
+            .alert("Odpověď se nepodařilo odeslat", isPresented: isShowing($sendError)) {
                 Button("OK", role: .cancel) {}
+            } message: {
+                Text(sendError ?? "")
             }
         }
-        .interactiveDismissDisabled(!trimmedText.isEmpty)
+        .interactiveDismissDisabled(!trimmedText.isEmpty || isSending)
         .duoInnerSheetPlacement(.leading)
         .duoPrefersToolbarCompression()
     }
 
     private func send() async {
-        guard let sender = message.sender else { return }
+        guard !isSending, !trimmedText.isEmpty, let sender = message.sender, !sender.id.isEmpty else { return }
         isSending = true
         defer { isSending = false }
         let recipientType = (sender.type?.isEmpty == false ? sender.type : nil) ?? "U"
@@ -1435,7 +1537,8 @@ struct ReplyView: View {
             try await BakiClient.shared.sendMessage(reply)
             dismiss()
         } catch {
-            sendFailed = true
+            guard !error.isCancellation else { return }
+            sendError = KomensSendFailure.message(for: error)
         }
     }
 }

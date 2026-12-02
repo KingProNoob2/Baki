@@ -71,8 +71,10 @@ struct MacMessagesView: View {
             }
         }
         .sheet(isPresented: $showingCompose) {
-            ComposeMessageView()
-                .frame(minWidth: 500, minHeight: 520)
+            ComposeMessageView {
+                reloadToken &+= 1
+            }
+            .frame(minWidth: 500, minHeight: 520)
         }
         .onChange(of: source) { selection = nil }
         .onChange(of: selection) {
@@ -93,14 +95,14 @@ struct MacMessagesView: View {
     }
 
     private func row(_ message: KomensMessage) -> some View {
-        let sender = message.senderName
+        let name = message.counterpartName
 
         return HStack(alignment: .top, spacing: 12) {
-            SenderAvatar(name: sender)
+            SenderAvatar(name: name)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(sender ?? "")
+                    Text(name ?? "")
                         .font(.headline)
                         .fontWeight(message.isUnread ? .bold : .semibold)
                         .lineLimit(1)
@@ -123,10 +125,16 @@ struct MacMessagesView: View {
                         .font(.subheadline)
                         .lineLimit(2)
                 }
-                if let date = message.effectiveDateString {
-                    Text(BakiDate.formatDisplayDate(date))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    if let date = message.effectiveDateString {
+                        Text(BakiDate.formatDisplayDate(date))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    if let status = message.sentReadStatus {
+                        SentReadLabel(status: status, font: .caption.weight(.medium))
+                    }
                 }
             }
         }

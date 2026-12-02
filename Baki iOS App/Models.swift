@@ -423,6 +423,10 @@ struct KomensMessage: Codable, Identifiable {
     let confirmed: Bool?
     let lifeTime: String?
     let type: String?
+    /// Set only on messages the user sent.
+    let recipientsCount: Int?
+    /// How many of those recipients have read it (sent messages only).
+    let recipientsReadCount: Int?
 
     var awaitsConfirmation: Bool {
         confirmed != true && (canConfirm == true || lifeTime?.caseInsensitiveCompare("ToConfirm") == .orderedSame)
@@ -431,6 +435,55 @@ struct KomensMessage: Codable, Identifiable {
     /// The sender's name, falling back to the message's "relevant" person.
     var senderName: String? {
         [sender?.name, relevantName].firstNonEmpty
+    }
+
+    var isSent: Bool { recipientsCount != nil }
+
+    /// Who a sent message went to: for those, "RelevantName" is the (first) recipient.
+    var recipientsText: String? {
+        guard isSent, let name = relevantName?.nonEmptyTrimmed else { return nil }
+        let others = (recipientsCount ?? 1) - 1
+        return others > 0 ? "\(name) a \(others) další" : name
+    }
+
+    /// Whether the recipients of a sent message have read it; nil for received messages.
+    var sentReadStatus: SentReadStatus? {
+        guard let total = recipientsCount, total > 0 else { return nil }
+        let read = min(max(recipientsReadCount ?? 0, 0), total)
+        if read == total { return .read(total: total) }
+        return read == 0 ? .unread : .partial(read: read, total: total)
+    }
+
+    enum SentReadStatus: Equatable {
+        case unread
+        case partial(read: Int, total: Int)
+        case read(total: Int)
+
+        var title: String {
+            switch self {
+            case .unread: return "Nepřečteno"
+            case .partial(let read, let total): return "Přečteno \(read) z \(total)"
+            case .read(let total): return total > 1 ? "Přečetli všichni" : "Přečteno"
+            }
+        }
+
+        var systemImage: String {
+            switch self {
+            case .unread: return "envelope.badge"
+            case .partial: return "checkmark.circle"
+            case .read: return "checkmark.circle.fill"
+            }
+        }
+
+        var isFullyRead: Bool {
+            if case .read = self { return true }
+            return false
+        }
+    }
+
+    /// The other side of the conversation: the recipient of a sent message, else the sender.
+    var counterpartName: String? {
+        isSent ? recipientsText : senderName
     }
 
     var isUnread: Bool {
@@ -465,6 +518,8 @@ struct KomensMessage: Codable, Identifiable {
         case confirmed = "Confirmed"
         case lifeTime = "LifeTime"
         case type = "Type"
+        case recipientsCount = "RecipientsCount"
+        case recipientsReadCount = "RecipientsProcessedCount"
     }
 }
 
