@@ -154,6 +154,8 @@ struct MarksScreen: View {
     @State private var selectedSubjectID: String?
     @State private var selectedMarkID: String?
     @State private var selectedMeasureID: String?
+    /// The mark a tapped notification pushed.
+    @State private var notifiedMarkID: String?
 
     private var subjects: [SubjectMarks] { marks.value.subjects }
     private var recentMarks: [SubjectMark] { marks.value.recent }
@@ -195,6 +197,15 @@ struct MarksScreen: View {
                 }
             }
         }
+        .navigationDestination(item: $notifiedMarkID) { id in
+            if let entry = recentMarks.first(where: { $0.id == id }) {
+                MarkDetailView(entry: entry)
+            }
+        }
+        .onChange(of: NotificationService.shared.pendingTarget, initial: true) {
+            guard let id = NotificationService.shared.takePendingItem(for: .marks)?.itemID else { return }
+            Task { await openNotifiedMark(id: id) }
+        }
         .task { await marks.load() }
         .task(id: mode == .measures) {
             if mode == .measures { await measures.load() }
@@ -205,6 +216,21 @@ struct MarksScreen: View {
             } else {
                 await marks.load()
             }
+        }
+    }
+
+    /// Shows the mark of a tapped notification, loading the marks first if it is newer than the cache.
+    private func openNotifiedMark(id: String) async {
+        if !recentMarks.contains(where: { $0.id == id }) {
+            await marks.load()
+        }
+        guard let entry = recentMarks.first(where: { $0.id == id }) else { return }
+        if duoSplit.isActive {
+            if mode == .measures { mode = .recent }
+            selectedMarkID = id
+            selectedSubjectID = entry.subject.id
+        } else {
+            notifiedMarkID = id
         }
     }
 

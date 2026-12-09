@@ -12,6 +12,45 @@ enum NotificationRoute: String, Hashable, Sendable {
     case noticeboard
 }
 
+/// What a tapped notification opens: its screen and, when it is about one item, that item.
+nonisolated struct NotificationTarget: Hashable, Sendable {
+    let route: NotificationRoute
+    /// The mark's or message's ID.
+    var itemID: String? = nil
+    /// The changed timetable day, `yyyy-MM-dd`.
+    var day: String? = nil
+
+    private enum Key {
+        static let route = "route"
+        static let itemID = "id"
+        static let day = "day"
+    }
+
+    var opensItem: Bool { itemID != nil || day != nil }
+
+    init(route: NotificationRoute, itemID: String? = nil, day: String? = nil) {
+        self.route = route
+        self.itemID = itemID
+        self.day = day
+    }
+
+    /// Reads a local notification's or a push's payload (the push server sends the same keys).
+    init?(userInfo: [AnyHashable: Any], threadIdentifier: String) {
+        let rawRoute = (userInfo[Key.route] as? String) ?? threadIdentifier
+        guard let route = NotificationRoute(rawValue: rawRoute) else { return nil }
+        self.route = route
+        self.itemID = (userInfo[Key.itemID] as? String)?.nonEmptyTrimmed
+        self.day = (userInfo[Key.day] as? String)?.nonEmptyTrimmed
+    }
+
+    var userInfo: [String: String] {
+        var info = [Key.route: route.rawValue]
+        info[Key.itemID] = itemID
+        info[Key.day] = day
+        return info
+    }
+}
+
 enum NotificationPreferenceKey {
     static let marks = "notifications.marks"
     static let komens = "notifications.komens"
@@ -30,7 +69,9 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     static let shared = NotificationService()
     static let refreshTaskIdentifier = "com.kpn2.Baki.refresh"
 
-    var pendingRoute: NotificationRoute?
+    /// The last tapped notification, until it has been opened. `MainTabView` switches to its tab; the
+    /// screen there takes its item with `takePendingItem(for:)`.
+    var pendingTarget: NotificationTarget?
     var authorizationStatus: UNAuthorizationStatus = .notDetermined
     var isChecking = false
     var marksEnabled: Bool {
@@ -85,6 +126,13 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
 
     var isAuthorized: Bool {
         authorizationStatus == .authorized || authorizationStatus == .provisional
+    }
+
+    /// The tapped notification's target if it opens an item on `route`'s screen, handed out once.
+    func takePendingItem(for route: NotificationRoute) -> NotificationTarget? {
+        guard let target = pendingTarget, target.route == route, target.opensItem else { return nil }
+        pendingTarget = nil
+        return target
     }
 
     // MARK: - Setup & Permissions
@@ -394,6 +442,8 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         var subtitle: String? = nil
         let body: String
         let route: NotificationRoute
+        var itemID: String? = nil
+        var day: String? = nil
     }
 
     /// Fetches every enabled category, diffs it against the snapshot and posts notifications for what's
@@ -552,7 +602,7 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
                 }
             }()
 
-            return PendingNotification(identifier: "baki.mark.\(mark.id)", title: title, body: body, route: .marks)
+            return PendingNotification(identifier: "baki.mark.\(mark.id)", title: title, body: body, route: .marks, itemID: mark.id)
         } batch: { newPairs in
             let preview = newPairs.prefix(3).map { "\($0.subject.displayName): \($0.mark.displayText)" }
             return PendingNotification(
@@ -577,7 +627,8 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
                 title: message.senderName ?? "Komens",
                 subtitle: preview != nil ? subject : nil,
                 body: preview ?? subject ?? "Nová zpráva",
-                route: .komens
+                route: .komens,
+                itemID: message.id
             )
         } batch: { newMessages in
             var seenSenders = Set<String>()
@@ -606,7 +657,8 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
                 title: "Nástěnka",
                 subtitle: subtitle,
                 body: preview ?? subject ?? sender ?? "Nový příspěvek",
-                route: .noticeboard
+                route: .noticeboard,
+                itemID: message.id
             )
         } batch: { newMessages in
             PendingNotification(
@@ -668,7 +720,8 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
                 title: "Změna rozvrhu",
                 subtitle: Self.formattedDayLabel(forDayKey: day.dayKey),
                 body: day.summary,
-                route: .timetable
+                route: .timetable,
+                day: day.dayKey
             )
         } batch: { changedDays in
             let labels = changedDays.prefix(3).map { Self.formattedDayLabel(forDayKey: $0.dayKey) }
@@ -676,7 +729,9 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
                 identifier: "baki.timetable.batch.\(Self.batchTimestamp)",
                 title: "Změny rozvrhu",
                 body: labels.joined(separator: ", ") + " (+\(changedDays.count - labels.count))",
-                route: .timetable
+                route: .timetable,
+                // The earliest changed day.
+                day: changedDays.first?.dayKey
             )
         }
     }
@@ -692,7 +747,7 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         content.body = item.body
         content.sound = .default
         content.threadIdentifier = item.route.rawValue
-        content.userInfo = ["route": item.route.rawValue]
+        content.userInfo = NotificationTarget(route: item.route, itemID: item.itemID, day: item.day).userInfo
         content.interruptionLevel = .active
 
         let request = UNNotificationRequest(identifier: item.identifier, content: content, trigger: nil)
@@ -714,15 +769,14 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     ) {
         if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
             let content = response.notification.request.content
-            let rawRoute = (content.userInfo["route"] as? String) ?? content.threadIdentifier
-            if let route = NotificationRoute(rawValue: rawRoute) {
+            if let target = NotificationTarget(userInfo: content.userInfo, threadIdentifier: content.threadIdentifier) {
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
-                        NotificationService.shared.pendingRoute = route
+                        NotificationService.shared.pendingTarget = target
                     }
                 } else {
                     Task { @MainActor in
-                        NotificationService.shared.pendingRoute = route
+                        NotificationService.shared.pendingTarget = target
                     }
                 }
             }

@@ -114,7 +114,7 @@ func (w *Watcher) logf(format string, args ...any) {
 
 // send pushes to every device of the account. It reports success if at least one delivery worked
 // (or there is nobody to notify), so an item isn't retried forever because one phone is gone.
-func (w *Watcher) send(ctx context.Context, title, subtitle, message, route string) bool {
+func (w *Watcher) send(ctx context.Context, title, subtitle, message string, t Target) bool {
 	if ctx.Err() != nil {
 		return false
 	}
@@ -127,7 +127,7 @@ func (w *Watcher) send(ctx context.Context, title, subtitle, message, route stri
 		if ctx.Err() != nil {
 			return delivered
 		}
-		err := w.apns.Send(ctx, d, title, subtitle, message, route)
+		err := w.apns.Send(ctx, d, title, subtitle, message, t)
 		switch {
 		case err == nil:
 			delivered = true
@@ -331,7 +331,7 @@ func (w *Watcher) processMarks(ctx context.Context, r *MarksResponse) {
 		default:
 			body = "Nová známka"
 		}
-		return w.send(ctx, title, "", truncateRunes(body, 160), "marks")
+		return w.send(ctx, title, "", truncateRunes(body, 160), Target{Route: "marks", ID: id})
 	})
 }
 
@@ -390,7 +390,7 @@ func (w *Watcher) processMessages(ctx context.Context, msgs []Message, seen *map
 				body = "Nová zpráva"
 			}
 		}
-		return w.send(ctx, title, subtitle, body, route)
+		return w.send(ctx, title, subtitle, body, Target{Route: route, ID: id})
 	})
 }
 
@@ -409,6 +409,7 @@ func (w *Watcher) processTimetable(ctx context.Context) error {
 	}
 
 	type timetableAlert struct {
+		day      string
 		subtitle string
 		body     string
 	}
@@ -460,6 +461,7 @@ func (w *Watcher) processTimetable(ctx context.Context) error {
 					detail = "Změna"
 				}
 				byID[id] = timetableAlert{
+					day:      date,
 					subtitle: dayLabel,
 					body:     truncateRunes(prefix+detail, 160),
 				}
@@ -469,7 +471,7 @@ func (w *Watcher) processTimetable(ctx context.Context) error {
 	}
 	diffNew(&w.state.Changes, ids, func(id string) bool {
 		alert := byID[id]
-		return w.send(ctx, "Změna rozvrhu", alert.subtitle, alert.body, "timetable")
+		return w.send(ctx, "Změna rozvrhu", alert.subtitle, alert.body, Target{Route: "timetable", Day: alert.day})
 	})
 	// Drop changes for days that are over, so the state doesn't grow forever.
 	for id := range w.state.Changes {

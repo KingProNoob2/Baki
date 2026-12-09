@@ -262,11 +262,9 @@ struct MainTabView: View {
         .onChange(of: selection) {
             UserDefaults.standard.set(selection.rawValue, forKey: AppTab.lastKey)
         }
-        .onAppear {
-            consumePendingNotificationRoute()
-        }
-        .onChange(of: notificationService.pendingRoute) {
-            consumePendingNotificationRoute()
+        // The new value, not the stored one: the screen showing the item may take it first.
+        .onChange(of: notificationService.pendingTarget, initial: true) { _, target in
+            if let target { showNotificationTarget(target) }
         }
         .task {
             await notificationService.requestInitialPermissionIfNeeded()
@@ -287,10 +285,13 @@ struct MainTabView: View {
         }
     }
 
-    private func consumePendingNotificationRoute() {
-        guard let route = notificationService.pendingRoute else { return }
-        notificationService.pendingRoute = nil
-        switch route {
+    /// Switches to the tapped notification's screen. A target with an item is left for that screen,
+    /// which opens the item and clears it.
+    private func showNotificationTarget(_ target: NotificationTarget) {
+        if !target.opensItem {
+            notificationService.pendingTarget = nil
+        }
+        switch target.route {
         case .marks:
             selection = .marks
         case .timetable:

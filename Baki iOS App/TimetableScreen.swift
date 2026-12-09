@@ -96,6 +96,15 @@ enum TimetableLogic {
     /// The week the timetable opens on: this one, or next week at the weekend.
     static var todayWeekOffset: Int { currentWeekday >= 6 ? 1 : 0 }
 
+    /// Where `date` is in the timetable: its week offset from this week and its weekday (Monday = 1).
+    static func position(of date: Date) -> (weekOffset: Int, weekday: Int)? {
+        guard let thisWeek = calendar.dateInterval(of: .weekOfYear, for: Date())?.start,
+              let dateWeek = calendar.dateInterval(of: .weekOfYear, for: date)?.start,
+              let offset = calendar.dateComponents([.weekOfYear], from: thisWeek, to: dateWeek).weekOfYear,
+              weekRange.contains(offset) else { return nil }
+        return (offset, (calendar.component(.weekday, from: date) + 5) % 7 + 1)
+    }
+
     static func weekInterval(for offset: Int) -> DateInterval? {
         guard let shifted = calendar.date(byAdding: .weekOfYear, value: offset, to: Date()) else { return nil }
         return calendar.dateInterval(of: .weekOfYear, for: shifted)
@@ -421,6 +430,10 @@ struct TimetableScreen: View {
             goToToday: goToToday,
             changeWeek: changeWeek
         ))
+        .onChange(of: NotificationService.shared.pendingTarget, initial: true) {
+            guard let day = NotificationService.shared.takePendingItem(for: .timetable)?.day else { return }
+            showNotifiedDay(day)
+        }
         .task(id: weekOffset) { await store.loadWeek(weekOffset) }
         .task(id: mode) {
             if mode == .permanent && store.permanent.value == nil {
@@ -835,6 +848,19 @@ struct TimetableScreen: View {
             weekOffset: weekOffset,
             daysOfWeek: { store.weeks[$0]?.days }
         )
+    }
+
+    /// Shows the day of a tapped timetable-change notification (`yyyy-MM-dd`). The permanent
+    /// timetable has no changes, so it switches to the day view.
+    private func showNotifiedDay(_ key: String) {
+        guard let date = BakiDate.dayFormatter.date(from: key),
+              let position = TimetableLogic.position(of: date) else { return }
+        if mode == .permanent { mode = .day }
+        selectedLesson = nil
+        withAnimation {
+            weekOffset = position.weekOffset
+            selectedWeekday = position.weekday
+        }
     }
 
     private func goToToday() {

@@ -91,7 +91,15 @@ func (a *APNs) token() (string, error) {
 // errDeadToken means Apple says the device token is no longer valid and should be dropped.
 var errDeadToken = fmt.Errorf("device token is no longer valid")
 
-func (a *APNs) Send(ctx context.Context, d Device, title, subtitle, body, route string) error {
+// Target is what tapping a notification opens in the app: a screen and, when the notification is
+// about one item, that item. The app reads the same keys from its own local notifications.
+type Target struct {
+	Route string // marks, komens, noticeboard or timetable
+	ID    string // the mark or message
+	Day   string // the changed timetable day, 2006-01-02
+}
+
+func (a *APNs) Send(ctx context.Context, d Device, title, subtitle, body string, t Target) error {
 	jwt, err := a.token()
 	if err != nil {
 		return err
@@ -108,12 +116,14 @@ func (a *APNs) Send(ctx context.Context, d Device, title, subtitle, body, route 
 		"alert": alert,
 		"sound": "default",
 	}
-	if route != "" {
-		aps["thread-id"] = route
+	if t.Route != "" {
+		aps["thread-id"] = t.Route
 	}
 	root := map[string]any{"aps": aps}
-	if route != "" {
-		root["route"] = route
+	for key, value := range map[string]string{"route": t.Route, "id": t.ID, "day": t.Day} {
+		if value != "" {
+			root[key] = value
+		}
 	}
 	payload, _ := json.Marshal(root)
 	req, err := http.NewRequestWithContext(ctx, "POST", "https://"+host+"/3/device/"+d.Token, bytes.NewReader(payload))

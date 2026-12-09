@@ -282,6 +282,8 @@ struct MessagesScreen: View {
     @FocusState private var isSearchFieldFocused: Bool
     @State private var selectedMessageID: String?
     @State private var selectedConceptID: String?
+    /// The message a tapped notification pushed.
+    @State private var notifiedMessageID: String?
 
     init(source: MessageSource) {
         _store = State(initialValue: MessagesStore(source: source))
@@ -367,8 +369,45 @@ struct MessagesScreen: View {
             selectedMessageID = nil
             selectedConceptID = nil
         }
+        .navigationDestination(item: $notifiedMessageID) { id in
+            if let message = store.messages.first(where: { $0.id == id }) {
+                messageDetail(message)
+                    .task { await store.markAsRead(message) }
+            }
+        }
+        .onChange(of: NotificationService.shared.pendingTarget, initial: true) {
+            guard let route = notificationRoute,
+                  let id = NotificationService.shared.takePendingItem(for: route)?.itemID else { return }
+            Task { await openNotifiedMessage(id: id) }
+        }
         .task(id: source) {
             await store.load()
+        }
+    }
+
+    /// The notifications this screen opens: new inbox messages, or new noticeboard posts.
+    private var notificationRoute: NotificationRoute? {
+        switch source {
+        case .komens: return .komens
+        case .noticeboard: return .noticeboard
+        }
+    }
+
+    /// Shows the message of a tapped notification, switching to the inbox and loading it first if
+    /// the message is newer than the cache.
+    private func openNotifiedMessage(id: String) async {
+        if source.isKomens && store.folder != .received {
+            store.folder = .received
+            await store.load()
+        } else if !store.messages.contains(where: { $0.id == id }) {
+            await store.load()
+        }
+        guard store.messages.contains(where: { $0.id == id }) else { return }
+        if duoSplit.isActive {
+            if isSearching { closeSearch() }
+            selectedMessageID = id
+        } else {
+            notifiedMessageID = id
         }
     }
 
