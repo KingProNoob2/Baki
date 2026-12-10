@@ -13,59 +13,25 @@ extension Notification.Name {
     static let bakiKomensUnreadCountDidChange = Notification.Name("bakiKomensUnreadCountDidChange")
 }
 
+/// Shared storage helpers, plus shortcuts to the open account's details for screens.
 struct CredentialStorage {
     static let appGroupId = "group.com.kpn2.baki"
     private static let defaults = UserDefaults(suiteName: appGroupId)
     private static let keychain = KeychainSwift()
 
-    static var baseURL: String {
-        get { get("baseURL") }
-        set { set(newValue, forKey: "baseURL") }
+    /// The open account's credentials, or nil when nobody is signed in.
+    static var active: AccountCredentials? {
+        AccountStore.activeAccountID.map(AccountCredentials.init)
     }
 
-    static var bearer: String {
-        get { get("bearer") }
-        set { set(newValue, forKey: "bearer") }
-    }
-
-    static var username: String {
-        get { get("username") }
-        set { set(newValue, forKey: "username") }
-    }
-
-    static var refreshToken: String {
-        get { get("refreshToken") }
-        set { set(newValue, forKey: "refreshToken") }
-    }
-
-    static var tokenExpiresAt: Date? {
-        get {
-            let ts = defaults?.double(forKey: "tokenExpiresAt") ?? UserDefaults.standard.double(forKey: "tokenExpiresAt")
-            return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
-        }
-        set {
-            let ts = newValue?.timeIntervalSince1970 ?? 0
-            defaults?.set(ts, forKey: "tokenExpiresAt")
-            UserDefaults.standard.set(ts, forKey: "tokenExpiresAt")
-        }
-    }
-
-    static var hasValidSession: Bool {
-        !baseURL.isEmpty && (!bearer.isEmpty || !refreshToken.isEmpty)
-    }
+    static var baseURL: String { active?.baseURL ?? "" }
+    static var username: String { active?.username ?? "" }
+    static var hasValidSession: Bool { active?.hasValidSession ?? false }
+    static var cachedTimetable: TimetableResponse? { active?.cachedTimetable }
 
     static var schoolHost: String {
         let url = baseURL
         return URL(string: url)?.host() ?? url
-    }
-
-    static var cachedTimetable: TimetableResponse? {
-        guard let data = defaults?.data(forKey: "cachedTimetable") else { return nil }
-        return try? JSONDecoder().decode(TimetableResponse.self, from: data)
-    }
-
-    static func cacheTimetable(_ data: Data) {
-        defaults?.set(data, forKey: "cachedTimetable")
     }
 
     static func get(_ key: String) -> String {
@@ -83,53 +49,218 @@ struct CredentialStorage {
         keychain.set(value, forKey: key)
     }
 
-    static func clear() {
-        defaults?.removeObject(forKey: "baseURL")
-        defaults?.removeObject(forKey: "bearer")
-        defaults?.removeObject(forKey: "refreshToken")
-        defaults?.removeObject(forKey: "username")
-        defaults?.removeObject(forKey: "cachedTimetable")
-        defaults?.removeObject(forKey: "tokenExpiresAt")
-        UserDefaults.standard.removeObject(forKey: "tokenExpiresAt")
-        APICache.shared.clearAll()
-        keychain.delete("baseURL")
-        keychain.delete("bearer")
-        keychain.delete("refreshToken")
-        keychain.delete("username")
-        let attachmentsDir = FileManager.default.temporaryDirectory.appendingPathComponent("Attachments", isDirectory: true)
-        try? FileManager.default.removeItem(at: attachmentsDir)
+    static func remove(_ key: String) {
+        defaults?.removeObject(forKey: key)
+        keychain.delete(key)
     }
 
     static func signOut() {
+        if let id = AccountStore.activeAccountID {
+            signOut(accountID: id)
+        }
+    }
+
+    /// Forgets the account: its tokens, cached data, settings, push registration and notifications.
+    /// If it was the open one, afterwards no account is open.
+    static func signOut(accountID: String) {
+        let wasActive = accountID == AccountStore.activeAccountID
         #if os(iOS)
-        PushService.shared.disconnectOnSignOut()
+        // Needs the account's login and settings, so it runs before they are removed.
+        PushService.shared.disconnectOnSignOut(accountID: accountID)
         #endif
-        BakiClient.shared.resetSession()
-        clear()
+        BakiClient.discard(accountID: accountID)
+        AccountCredentials(accountID: accountID).clear()
+        AccountDefaults.removeAll(for: accountID)
+        AccountStore.remove(id: accountID)
+        let attachmentsDir = FileManager.default.temporaryDirectory.appendingPathComponent("Attachments", isDirectory: true)
+        try? FileManager.default.removeItem(at: attachmentsDir)
         WidgetCenter.shared.reloadTimelines(ofKind: "BakiTimetableWidget")
         #if os(iOS)
-        NotificationService.shared.clearState()
+        NotificationService.shared.accountRemoved(accountID)
         #endif
-        NotificationCenter.default.post(name: .bakiDidSignOut, object: nil)
+        if wasActive {
+            NotificationCenter.default.post(name: .bakiDidSignOut, object: nil)
+        }
+    }
+
+    static func signOutAll() {
+        // The open account last, so the others don't briefly open in its place.
+        let active = AccountStore.activeAccountID
+        for account in AccountStore.accounts where account.id != active {
+            signOut(accountID: account.id)
+        }
+        if let active {
+            signOut(accountID: active)
+        }
+    }
+
+    /// The school rejected the saved login: drops the tokens but keeps the account, its cached data and
+    /// settings, and marks it so the user is asked for the password again.
+    static func expireSession(accountID: String) {
+        BakiClient.client(for: accountID).resetSession()
+        AccountCredentials(accountID: accountID).clearTokens()
+        AccountStore.update(accountID) { $0.needsSignIn = true }
+    }
+
+    // MARK: - Single-account data from before multiple accounts
+
+    private enum LegacyKey {
+        static let baseURL = "baseURL"
+        static let username = "username"
+        static let bearer = "bearer"
+        static let refreshToken = "refreshToken"
+        static let tokenExpiresAt = "tokenExpiresAt"
+        static let cachedTimetable = "cachedTimetable"
+    }
+
+    /// Turns the login saved by older versions into an account, moves its tokens and cached data
+    /// over, and deletes the old keys. Returns nil when there was no usable login.
+    static func migrateLegacyAccount() -> Account? {
+        let baseURL = get(LegacyKey.baseURL)
+        let username = get(LegacyKey.username)
+        let bearer = get(LegacyKey.bearer)
+        let refreshToken = get(LegacyKey.refreshToken)
+        let expiry = defaults?.double(forKey: LegacyKey.tokenExpiresAt) ?? 0
+        let timetable = defaults?.data(forKey: LegacyKey.cachedTimetable)
+
+        var migrated: Account?
+        if !baseURL.isEmpty, !bearer.isEmpty || !refreshToken.isEmpty {
+            let account = Account(baseURL: baseURL, username: username)
+            let credentials = AccountCredentials(accountID: account.id)
+            credentials.bearer = bearer
+            credentials.refreshToken = refreshToken
+            if expiry > 0 {
+                credentials.tokenExpiresAt = Date(timeIntervalSince1970: expiry)
+            }
+            if let timetable {
+                credentials.cacheTimetable(timetable)
+            }
+            APICache.adoptLegacyFiles(intoAccount: account.id)
+            migrated = account
+        } else {
+            APICache.removeLegacyFiles()
+        }
+
+        for key in [LegacyKey.baseURL, LegacyKey.username, LegacyKey.bearer, LegacyKey.refreshToken] {
+            remove(key)
+        }
+        defaults?.removeObject(forKey: LegacyKey.tokenExpiresAt)
+        defaults?.removeObject(forKey: LegacyKey.cachedTimetable)
+        UserDefaults.standard.removeObject(forKey: LegacyKey.tokenExpiresAt)
+        return migrated
     }
 }
 
-/// Raw API responses kept in memory and on disk, so screens can show the last data instantly and offline.
+/// One account's tokens and widget timetable, stored under keys prefixed with its ID.
+struct AccountCredentials {
+    let accountID: String
+
+    private func key(_ name: String) -> String { "acct.\(accountID).\(name)" }
+    private var defaults: UserDefaults { AccountStore.defaults }
+
+    var baseURL: String { AccountStore.account(id: accountID)?.baseURL ?? "" }
+    var username: String { AccountStore.account(id: accountID)?.username ?? "" }
+
+    var bearer: String {
+        get { CredentialStorage.get(key("bearer")) }
+        nonmutating set { CredentialStorage.set(newValue, forKey: key("bearer")) }
+    }
+
+    var refreshToken: String {
+        get { CredentialStorage.get(key("refreshToken")) }
+        nonmutating set { CredentialStorage.set(newValue, forKey: key("refreshToken")) }
+    }
+
+    var tokenExpiresAt: Date? {
+        get {
+            let ts = defaults.double(forKey: key("tokenExpiresAt"))
+            return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+        }
+        nonmutating set {
+            defaults.set(newValue?.timeIntervalSince1970 ?? 0, forKey: key("tokenExpiresAt"))
+        }
+    }
+
+    var hasValidSession: Bool {
+        !baseURL.isEmpty && (!bearer.isEmpty || !refreshToken.isEmpty)
+    }
+
+    var cachedTimetable: TimetableResponse? {
+        guard let data = defaults.data(forKey: key("cachedTimetable")) else { return nil }
+        return try? JSONDecoder().decode(TimetableResponse.self, from: data)
+    }
+
+    func cacheTimetable(_ data: Data) {
+        defaults.set(data, forKey: key("cachedTimetable"))
+    }
+
+    func clearTokens() {
+        CredentialStorage.remove(key("bearer"))
+        CredentialStorage.remove(key("refreshToken"))
+        defaults.removeObject(forKey: key("tokenExpiresAt"))
+    }
+
+    func clear() {
+        clearTokens()
+        defaults.removeObject(forKey: key("cachedTimetable"))
+        APICache.removeAll(forAccount: accountID)
+    }
+}
+
+/// Raw API responses kept in memory and on disk, so screens can show the last data instantly and
+/// offline. Each account has its own cache in its own folder.
 @MainActor
 final class APICache {
-    static let shared = APICache()
+    private static var instances: [String: APICache] = [:]
+
+    private static var rootDirectory: URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("BakiAPICache", isDirectory: true)
+    }
+
+    static func forAccount(_ accountID: String) -> APICache {
+        if let cache = instances[accountID] { return cache }
+        let cache = APICache(directory: rootDirectory?.appendingPathComponent(accountID, isDirectory: true))
+        instances[accountID] = cache
+        return cache
+    }
+
+    static func removeAll(forAccount accountID: String) {
+        forAccount(accountID).clearAll()
+        instances[accountID] = nil
+    }
+
+    /// Older versions kept one account's responses directly in the root folder.
+    static func adoptLegacyFiles(intoAccount accountID: String) {
+        guard let root = rootDirectory else { return }
+        let target = root.appendingPathComponent(accountID, isDirectory: true)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: target, withIntermediateDirectories: true)
+        for file in legacyFiles(in: root) {
+            try? fm.moveItem(at: file, to: target.appendingPathComponent(file.lastPathComponent))
+        }
+    }
+
+    static func removeLegacyFiles() {
+        guard let root = rootDirectory else { return }
+        for file in legacyFiles(in: root) {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    private static func legacyFiles(in root: URL) -> [URL] {
+        let contents = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        return contents.filter { $0.pathExtension == "json" }
+    }
 
     private var memory: [String: Data] = [:]
     private let directory: URL?
 
-    private init() {
-        if let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
-            let dir = cachesDir.appendingPathComponent("BakiAPICache", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            self.directory = dir
-        } else {
-            self.directory = nil
+    private init(directory: URL?) {
+        if let directory {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }
+        self.directory = directory
     }
 
     func data(forKey key: String) -> Data? {
@@ -665,20 +796,54 @@ private enum Endpoints {
 
 @MainActor
 final class BakiClient {
-    static let shared = BakiClient()
+    /// The open account's client. With nobody signed in it is a client without an account, whose
+    /// requests fail and whose caches are empty.
+    static var shared: BakiClient { client(for: AccountStore.activeAccountID) }
 
-    private let session: URLSession
+    private static var clients: [String: BakiClient] = [:]
+    private static let signedOut = BakiClient(accountID: nil)
 
-    private init() {
+    static func client(for accountID: String?) -> BakiClient {
+        guard let accountID else { return signedOut }
+        if let client = clients[accountID] { return client }
+        let client = BakiClient(accountID: accountID)
+        clients[accountID] = client
+        return client
+    }
+
+    /// Cancels the account's in-flight work and forgets its client.
+    static func discard(accountID: String) {
+        clients.removeValue(forKey: accountID)?.resetSession()
+    }
+
+    private static let urlSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 30
-        self.session = URLSession(configuration: config)
+        return URLSession(configuration: config)
+    }()
+
+    let accountID: String?
+    private let session = BakiClient.urlSession
+    private let credentials: AccountCredentials?
+    private let cache: APICache?
+
+    private init(accountID: String?) {
+        self.accountID = accountID
+        self.credentials = accountID.map(AccountCredentials.init)
+        self.cache = accountID.map(APICache.forAccount)
     }
+
+    private var hasValidSession: Bool { credentials?.hasValidSession ?? false }
+    private var baseURL: String { credentials?.baseURL ?? "" }
+    private var bearer: String { credentials?.bearer ?? "" }
 
     // MARK: - Session
 
-    func login(schoolURL: String, username: String, password: String) async throws {
+    /// Signs in and saves the account (replacing the saved tokens if it already exists). Doesn't open
+    /// it: see `AccountStore.setActive`.
+    @discardableResult
+    static func login(schoolURL: String, username: String, password: String) async throws -> Account {
         let base = ServerURL.normalize(schoolURL)
         let (status, json) = try await requestTokens(base: base, grant: [
             "grant_type": "password",
@@ -696,23 +861,26 @@ final class BakiClient {
             )
         }
 
-        resetSession()
-        APICache.shared.clearAll()
-        CredentialStorage.baseURL = base
-        CredentialStorage.username = username
-        CredentialStorage.bearer = accessToken
-        CredentialStorage.refreshToken = refreshToken
-        storeTokenExpiry(from: json)
+        let account = Account(baseURL: base, username: username)
+        let client = client(for: account.id)
+        client.resetSession()
+        client.cache?.clearAll()
+        AccountStore.save(account)
+        let credentials = AccountCredentials(accountID: account.id)
+        credentials.bearer = accessToken
+        credentials.refreshToken = refreshToken
+        storeTokenExpiry(from: json, in: credentials)
+        return AccountStore.account(id: account.id) ?? account
     }
 
-    private func storeTokenExpiry(from json: [String: Any]) {
+    private static func storeTokenExpiry(from json: [String: Any], in credentials: AccountCredentials) {
         if let expiresIn = json["expires_in"] as? TimeInterval, expiresIn > 0 {
-            CredentialStorage.tokenExpiresAt = Date(timeIntervalSinceNow: expiresIn)
+            credentials.tokenExpiresAt = Date(timeIntervalSinceNow: expiresIn)
         }
     }
 
     /// POSTs an OAuth grant to the school's `/api/login` the way the official Android app does.
-    private func requestTokens(base: String, grant: [String: String]) async throws -> (status: Int, json: [String: Any]?) {
+    private static func requestTokens(base: String, grant: [String: String]) async throws -> (status: Int, json: [String: Any]?) {
         guard let url = ServerURL.validated(base, path: "/api/login") else {
             throw APIError.invalidURL
         }
@@ -720,18 +888,30 @@ final class BakiClient {
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.setValue("cs-CZ,cs;q=0.9", forHTTPHeaderField: "Accept-Language")
-        request.httpBody = Self.formBody(grant.merging(["client_id": "ANDR"]) { current, _ in current })
+        request.httpBody = formBody(grant.merging(["client_id": "ANDR"]) { current, _ in current })
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await urlSession.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw APIError.noData
         }
         return (http.statusCode, try? JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
+    /// Identifies one sign-in of one account, so work started for it can tell when it is outdated.
+    struct SessionStamp: Equatable {
+        let accountID: String?
+        let generation: Int
+    }
+
     /// Bumped on every sign-in/sign-out so responses that arrive for an old session are dropped.
     private(set) var sessionGeneration: Int = 0
     private var refreshTask: Task<Bool, Never>?
+
+    /// Compare against `BakiClient.shared.sessionStamp` later: it changes when the account signs in or
+    /// out, and when another account is opened.
+    var sessionStamp: SessionStamp {
+        SessionStamp(accountID: accountID, generation: sessionGeneration)
+    }
 
     func resetSession() {
         sessionGeneration &+= 1
@@ -742,11 +922,11 @@ final class BakiClient {
     /// Proactively refreshes the access token if it is missing or close to expiring,
     /// avoiding multiple concurrent 401 retries during background checks.
     func ensureFreshSession() async {
-        guard CredentialStorage.hasValidSession else { return }
+        guard let credentials, credentials.hasValidSession else { return }
         let needsRefresh: Bool
-        if CredentialStorage.bearer.isEmpty {
+        if credentials.bearer.isEmpty {
             needsRefresh = true
-        } else if let expiresAt = CredentialStorage.tokenExpiresAt {
+        } else if let expiresAt = credentials.tokenExpiresAt {
             needsRefresh = expiresAt.timeIntervalSinceNow < 90
         } else {
             needsRefresh = false
@@ -761,7 +941,7 @@ final class BakiClient {
         if let refreshTask {
             return await refreshTask.value
         }
-        if let failingToken, !CredentialStorage.bearer.isEmpty, CredentialStorage.bearer != failingToken {
+        if let failingToken, !bearer.isEmpty, bearer != failingToken {
             return true
         }
         let generation = sessionGeneration
@@ -780,17 +960,18 @@ final class BakiClient {
     }
 
     private func performRefresh(generation: Int) async -> Bool {
-        let refreshToken = CredentialStorage.refreshToken
+        guard let accountID, let credentials else { return false }
+        let refreshToken = credentials.refreshToken
         guard !refreshToken.isEmpty,
-              let result = try? await requestTokens(
-                base: CredentialStorage.baseURL,
+              let result = try? await Self.requestTokens(
+                base: credentials.baseURL,
                 grant: ["grant_type": "refresh_token", "refresh_token": refreshToken]
               ),
               !Task.isCancelled, sessionGeneration == generation else {
             return false
         }
         if result.status == 400 || result.status == 401 {
-            CredentialStorage.signOut()
+            CredentialStorage.expireSession(accountID: accountID)
             return false
         }
         guard result.status == 200,
@@ -799,11 +980,11 @@ final class BakiClient {
             return false
         }
 
-        CredentialStorage.bearer = newAccess
+        credentials.bearer = newAccess
         if let newRefresh = json["refresh_token"] as? String, !newRefresh.isEmpty {
-            CredentialStorage.refreshToken = newRefresh
+            credentials.refreshToken = newRefresh
         }
-        storeTokenExpiry(from: json)
+        Self.storeTokenExpiry(from: json, in: credentials)
         return true
     }
 
@@ -811,12 +992,12 @@ final class BakiClient {
 
     /// The week's timetable from the API cache, or else the widget's copy if it covers that week.
     func cachedTimetable(for date: Date = Date()) -> TimetableResponse? {
-        guard CredentialStorage.hasValidSession else { return nil }
+        guard hasValidSession else { return nil }
         if let cached = cached(Endpoints.timetable(date: date)) {
             return cached
         }
         if let week = BakiDate.week(containing: date),
-           let widgetCopy = CredentialStorage.cachedTimetable,
+           let widgetCopy = credentials?.cachedTimetable,
            widgetCopy.days.contains(where: { day in
                BakiDate.parse(day.date).map { $0 >= week.start && $0 < week.end } == true
            }) {
@@ -843,12 +1024,12 @@ final class BakiClient {
         guard !fromCache else { return response }
 
         if updatesCache {
-            CredentialStorage.cacheTimetable(data)
+            credentials?.cacheTimetable(data)
             WidgetCenter.shared.reloadTimelines(ofKind: "BakiTimetableWidget")
         }
         #if os(iOS)
-        if recordSnapshot && !forBackgroundCheck {
-            NotificationService.shared.recordTimetable(response)
+        if recordSnapshot && !forBackgroundCheck, let accountID {
+            NotificationService.shared.recordTimetable(response, accountID: accountID)
         }
         #endif
         return response
@@ -865,8 +1046,8 @@ final class BakiClient {
     func fetchMarks(timeout: TimeInterval? = nil, forBackgroundCheck: Bool = false) async throws -> MarksResponse {
         let (response, fromCache) = try await load(Endpoints.marks, timeout: timeout, fallbackToCache: !forBackgroundCheck)
         #if os(iOS)
-        if !fromCache && !forBackgroundCheck {
-            NotificationService.shared.recordMarks(response)
+        if !fromCache && !forBackgroundCheck, let accountID {
+            NotificationService.shared.recordMarks(response, accountID: accountID)
         }
         #endif
         return response
@@ -912,8 +1093,8 @@ final class BakiClient {
         let (messages, fromCache) = try await load(Endpoints.messages(type), timeout: timeout, fallbackToCache: !forBackgroundCheck)
 
         #if os(iOS)
-        if !fromCache && !forBackgroundCheck {
-            NotificationService.shared.recordMessages(messages, type: type)
+        if !fromCache && !forBackgroundCheck, let accountID {
+            NotificationService.shared.recordMessages(messages, type: type, accountID: accountID)
         }
         #endif
 
@@ -1003,7 +1184,28 @@ final class BakiClient {
     // MARK: - User & Absence
 
     func cachedUser() -> UserInfo? { cached(Endpoints.user) }
-    func fetchUser() async throws -> UserInfo { try await fetch(Endpoints.user) }
+    func fetchUser() async throws -> UserInfo {
+        let user = try await fetch(Endpoints.user)
+        saveProfile(from: user)
+        return user
+    }
+
+    /// Copies the student's and school's names onto the saved account, for the account picker.
+    private func saveProfile(from user: UserInfo) {
+        guard let accountID else { return }
+        AccountStore.update(accountID) { account in
+            if let name = user.displayName.nonEmptyTrimmed { account.displayName = name }
+            if let school = user.schoolName { account.schoolName = school }
+        }
+    }
+
+    /// Fills in the account's names from the cached profile, then from a fresh download.
+    func refreshAccountProfile() async {
+        if let accountID, AccountStore.account(id: accountID)?.displayName == nil, let cached = cachedUser() {
+            saveProfile(from: cached)
+        }
+        _ = try? await fetchUser()
+    }
 
     func cachedAbsence() -> AbsenceResponse? { cached(Endpoints.absence) }
     func fetchAbsence() async throws -> AbsenceResponse { try await fetch(Endpoints.absence) }
@@ -1129,7 +1331,7 @@ final class BakiClient {
 
         // The base URL is stored without a trailing slash (see `ServerURL.normalize`).
         let path = "/api/3/login/\(token.percentEscaped)?returnUrl=\(returnUrl.percentEscaped)"
-        guard let url = URL(string: CredentialStorage.baseURL + path) else {
+        guard let url = URL(string: baseURL + path) else {
             throw APIError.invalidURL
         }
         return url
@@ -1165,8 +1367,8 @@ final class BakiClient {
     // MARK: - Requests
 
     private func cached<Value>(_ endpoint: Endpoint<Value>) -> Value? {
-        guard CredentialStorage.hasValidSession,
-              let data = APICache.shared.data(forKey: endpoint.cacheKey) else { return nil }
+        guard hasValidSession,
+              let data = cache?.data(forKey: endpoint.cacheKey) else { return nil }
         return try? endpoint.decode(data)
     }
 
@@ -1199,15 +1401,15 @@ final class BakiClient {
             case .external(let url):
                 data = try await performPublicRequest(url: url)
             }
-            APICache.shared.store(data, forKey: endpoint.cacheKey)
+            cache?.store(data, forKey: endpoint.cacheKey)
             return (data, false)
         } catch {
             if error.isCancellation { throw error }
             if case APIError.unauthorized = error { throw error }
             if fallbackToCache,
                sessionGeneration == generation,
-               CredentialStorage.hasValidSession,
-               let cached = APICache.shared.data(forKey: endpoint.cacheKey) {
+               hasValidSession,
+               let cached = cache?.data(forKey: endpoint.cacheKey) {
                 return (cached, true)
             }
             throw error
@@ -1233,7 +1435,7 @@ final class BakiClient {
         timeout: TimeInterval? = nil
     ) async throws -> Data {
         let generation = sessionGeneration
-        guard let url = ServerURL.validated(CredentialStorage.baseURL, path: path) else {
+        guard let url = ServerURL.validated(baseURL, path: path) else {
             throw APIError.invalidURL
         }
 
@@ -1253,7 +1455,7 @@ final class BakiClient {
             return request
         }
 
-        let initialBearer = CredentialStorage.bearer
+        let initialBearer = bearer
         let (data, response) = try await session.data(for: makeRequest(bearer: initialBearer))
         guard sessionGeneration == generation else {
             throw CancellationError()
@@ -1266,7 +1468,7 @@ final class BakiClient {
             guard refreshed else {
                 throw APIError.unauthorized
             }
-            let (retryData, retryResponse) = try await session.data(for: makeRequest(bearer: CredentialStorage.bearer))
+            let (retryData, retryResponse) = try await session.data(for: makeRequest(bearer: bearer))
             guard sessionGeneration == generation else {
                 throw CancellationError()
             }

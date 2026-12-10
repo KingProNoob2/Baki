@@ -943,8 +943,8 @@ struct AbsenceScreen: View {
                 }
             }
         }
+        // Shows the cached copy right away and refreshes it from the server.
         .task {
-            guard store.response == nil else { return }
             await store.absence.load()
         }
         .task(id: activeMode == .timetable ? store.timetableDaysKey : nil) {

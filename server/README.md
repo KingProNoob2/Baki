@@ -34,6 +34,9 @@ Settings → **Push server**: enter the server URL, the API key and your Bakalá
 (the app doesn't keep it), then tap Connect. The categories you enabled under Notifications
 decide what you get. From then on the app stops polling by itself and relies on the server.
 
+With several accounts in the app, each account is connected on its own (switch to it and connect
+again). Its notifications then start with the account's name, and tapping one opens that account.
+
 ## Notes
 
 - The first poll for a new account stores what already exists and sends nothing.

@@ -100,6 +100,7 @@ struct BakiCommands: Commands {
     @FocusedValue(\.sectionNavigator) private var navigator
     @FocusedValue(\.refreshAction) private var refresh
     @FocusedValue(\.timetableCommands) private var timetable
+    private let accounts = AccountList.shared
 
     var body: some Commands {
         CommandGroup(after: .toolbar) {
@@ -113,6 +114,16 @@ struct BakiCommands: Commands {
                 Button(section.title) { navigator?.select(section) }
                     .keyboardShortcut(index < 9 ? KeyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command) : nil)
                     .disabled(navigator == nil)
+            }
+        }
+
+        CommandMenu("Účet") {
+            ForEach(Array(accounts.accounts.enumerated()), id: \.element.id) { index, account in
+                Toggle(account.title, isOn: Binding(
+                    get: { account.id == accounts.activeID },
+                    set: { if $0 { AccountStore.setActive(account.id) } }
+                ))
+                .keyboardShortcut(index < 9 ? KeyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: [.command, .control]) : nil)
             }
         }
 
@@ -141,6 +152,8 @@ struct MacMainView: View {
     @State private var user = BakiClient.shared.cachedUser()
     @State private var isAtSchool: Bool?
     @State private var detailModel = MacDetailModel()
+    @State private var accounts = AccountList.shared
+    @State private var showingAddAccount = false
 
     var body: some View {
         NavigationSplitView {
@@ -186,7 +199,7 @@ struct MacMainView: View {
         .onChange(of: selection) {
             detailModel.reset()
             if let selection {
-                UserDefaults.standard.set(selection.rawValue, forKey: AppSection.lastKey)
+                UserDefaults.standard.set(selection.rawValue, forKey: AccountDefaults.scoped(AppSection.lastKey))
             }
         }
         // Fetching the inbox broadcasts its unread count, which the badge follows.
@@ -223,38 +236,20 @@ struct MacMainView: View {
         let details = [user?.className, user?.displayUserType].compactMap { $0 }.joined(separator: " · ")
 
         return HStack(spacing: 10) {
-            SenderAvatar(name: name)
-                .scaleEffect(0.75)
-                .frame(width: 34, height: 34)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(name ?? "Účet")
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1)
-                if !details.isEmpty || isAtSchool != nil {
-                    HStack(spacing: 5) {
-                        if let isAtSchool {
-                            Circle()
-                                .fill(isAtSchool ? Color.green : Color.secondary.opacity(0.5))
-                                .frame(width: 6, height: 6)
-                                .accessibilityLabel(isAtSchool ? "Ve škole" : "Mimo školu")
-                        }
-                        if !details.isEmpty {
-                            Text(details)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        } else if let isAtSchool {
-                            Text(isAtSchool ? "Ve škole" : "Mimo školu")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
+            Menu {
+                AccountSwitcherMenuItems(onAdd: { showingAddAccount = true })
+            } label: {
+                HStack(spacing: 10) {
+                    AccountAvatar(account: accounts.activeAccount, size: 34)
+                    accountSummary(name: name, details: details)
+                    Spacer(minLength: 0)
                 }
+                .contentShape(Rectangle())
             }
-
-            Spacer(minLength: 0)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .help("Přepnout účet")
 
             SettingsLink {
                 Image(systemName: "gearshape")
@@ -266,12 +261,44 @@ struct MacMainView: View {
         .padding(10)
         .glassEffect(.regular, in: .rect(cornerRadius: 16, style: .continuous))
         .padding(10)
+        .sheet(isPresented: $showingAddAccount) {
+            AddAccountSheet()
+        }
         .task {
             if user == nil {
                 user = try? await BakiClient.shared.fetchUser()
             }
             if let presence = try? await BakiClient.shared.fetchStudentAtSchool() {
                 isAtSchool = presence
+            }
+        }
+    }
+
+    private func accountSummary(name: String?, details: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(accounts.activeAccount?.nickname?.nonEmptyTrimmed ?? name ?? "Účet")
+                .font(.callout.weight(.medium))
+                .lineLimit(1)
+            if !details.isEmpty || isAtSchool != nil {
+                HStack(spacing: 5) {
+                    if let isAtSchool {
+                        Circle()
+                            .fill(isAtSchool ? Color.green : Color.secondary.opacity(0.5))
+                            .frame(width: 6, height: 6)
+                            .accessibilityLabel(isAtSchool ? "Ve škole" : "Mimo školu")
+                    }
+                    if !details.isEmpty {
+                        Text(details)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if let isAtSchool {
+                        Text(isAtSchool ? "Ve škole" : "Mimo školu")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
             }
         }
     }
@@ -284,18 +311,22 @@ struct MacMainView: View {
 // MARK: - Settings window (⌘,)
 
 struct MacSettingsView: View {
+    @State private var accounts = AccountList.shared
+
+    var body: some View {
+        // Rebuilt for each account, whose own settings it shows.
+        MacSettingsForm()
+            .id(accounts.activeID)
+    }
+}
+
+private struct MacSettingsForm: View {
     @AppStorage(AppAppearance.storageKey) private var appearance: AppAppearance = .system
-    @AppStorage(AppTab.restoreKey) private var restoreLastTab = false
-    @State private var showingSignOutConfirmation = false
+    @AppStorage(AccountDefaults.scoped(AppTab.restoreKey)) private var restoreLastTab = false
 
     var body: some View {
         Form {
-            Section("Účet") {
-                LabeledContent("Škola", value: CredentialStorage.schoolHost)
-                Button("Odhlásit se…", role: .destructive) {
-                    showingSignOutConfirmation = true
-                }
-            }
+            AccountsSettingsSections()
 
             Section {
                 Picker("Vzhled", selection: $appearance) {
@@ -318,12 +349,6 @@ struct MacSettingsView: View {
         .formStyle(.grouped)
         .frame(width: 460)
         .fixedSize(horizontal: false, vertical: true)
-        .confirmationDialog("Odhlásit se?", isPresented: $showingSignOutConfirmation, titleVisibility: .visible) {
-            Button("Odhlásit se", role: .destructive) {
-                CredentialStorage.signOut()
-            }
-            Button("Zrušit", role: .cancel) {}
-        }
     }
 }
 #endif

@@ -75,14 +75,35 @@ struct SchoolSelectScreen: View {
 
 struct LoginView: View {
     let schoolURL: String
-    @State private var username: String = ""
+    /// Set when signing in again to an account whose saved login stopped working.
+    var expiredAccount: Account?
+    @State private var username: String
     @State private var password: String = ""
     @State private var isLoggingIn: Bool = false
     @State private var errorMessage: String? = nil
 
+    init(schoolURL: String, initialUsername: String = "", expiredAccount: Account? = nil) {
+        self.schoolURL = schoolURL
+        self.expiredAccount = expiredAccount
+        _username = State(initialValue: initialUsername)
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 8) {
+                if let expiredAccount {
+                    VStack(spacing: 2) {
+                        Text(expiredAccount.title)
+                            .font(.headline)
+                            .lineLimit(1)
+                        Text("Přihlášení vypršelo. Zadejte heslo znovu.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .multilineTextAlignment(.center)
+                    .padding(.bottom, 2)
+                }
+
                 TextField("Uživatelské jméno", text: $username)
                     .tint(.blue)
                     .autocorrectionDisabled()

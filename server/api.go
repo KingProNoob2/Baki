@@ -21,6 +21,28 @@ type registerRequest struct {
 	Komens              bool   `json:"komens"`
 	Noticeboard         bool   `json:"noticeboard"`
 	Timetable           bool   `json:"timetable"`
+	// Label is shown with each notification for this account on this device (optional).
+	Label string `json:"label"`
+	// AccountID is the app's own ID for the account, returned in each push (optional).
+	AccountID string `json:"account_id"`
+}
+
+// device is the request's device, with its token lowercased and its label and account ID trimmed
+// to 64 characters.
+func (req registerRequest) device() Device {
+	trimmed := func(s string) string {
+		r := []rune(strings.TrimSpace(s))
+		if len(r) > 64 {
+			r = r[:64]
+		}
+		return string(r)
+	}
+	return Device{
+		Token:     strings.ToLower(req.DeviceToken),
+		Sandbox:   req.Sandbox,
+		Label:     trimmed(req.Label),
+		AccountID: trimmed(req.AccountID),
+	}
 }
 
 func newAPI(cfg *Config, mgr *Manager) http.Handler {
@@ -67,7 +89,7 @@ func newAPI(cfg *Config, mgr *Manager) http.Handler {
 			Komens:      req.Komens,
 			Noticeboard: req.Noticeboard,
 			Timetable:   req.Timetable,
-		}, Device{Token: strings.ToLower(req.DeviceToken), Sandbox: req.Sandbox}); err != nil {
+		}, req.device()); err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
@@ -88,7 +110,7 @@ func newAPI(cfg *Config, mgr *Manager) http.Handler {
 			return
 		}
 		if !mgr.Update(schoolURL, req.Username, req.Marks, req.Komens, req.Noticeboard, req.Timetable,
-			Device{Token: strings.ToLower(req.DeviceToken), Sandbox: req.Sandbox},
+			req.device(),
 			strings.ToLower(req.PreviousDeviceToken)) {
 			http.Error(w, "not registered", http.StatusNotFound)
 			return

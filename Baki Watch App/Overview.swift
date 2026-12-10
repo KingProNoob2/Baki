@@ -796,6 +796,12 @@ private struct AddableOverviewTileRow: View {
 struct Overview: View {
     @Environment(\.scenePhase) private var scenePhase
 
+    /// "Baki", or the open account's name once there are several accounts.
+    private let headerTitle: String = {
+        guard AccountStore.accounts.count > 1, let account = AccountStore.activeAccount else { return "Baki" }
+        return account.title
+    }()
+
     @State private var subjects: [SubjectMarks]
     @State private var timetable: TimetableResponse?
     @State private var receivedMessages: [KomensMessage]
@@ -1214,7 +1220,7 @@ struct Overview: View {
                     .padding(.top, 55)
                 }
                 .scrollDisabled(draggingTile != nil)
-                .bakiHeader(isEditing ? "Upravit" : "Baki", blurred: true)
+                .bakiHeader(isEditing ? "Upravit" : headerTitle, blurred: true)
             }
         }
         .onChange(of: activeTiles) {

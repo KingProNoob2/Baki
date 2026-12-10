@@ -240,8 +240,8 @@ struct HomeworkScreen: View {
         .alert("Úkol se nepodařilo změnit", isPresented: $store.toggleFailed) {
             Button("OK", role: .cancel) {}
         }
+        // Shows the cached copy right away and refreshes it from the server.
         .task {
-            guard !store.hasLoaded else { return }
             await store.load()
         }
         .refreshable {
@@ -436,12 +436,10 @@ struct HomeworkDetailView: View {
         }
 
         if let attachments = homework.attachments, !attachments.isEmpty {
-            Section {
-                AttachmentsSection(attachments: attachments)
-                    #if os(iOS)
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                    #endif
+            Section(AttachmentsSection.title(count: attachments.count)) {
+                ForEach(attachments) { attachment in
+                    AttachmentButton(attachment: attachment)
+                }
             }
         }
 

@@ -198,36 +198,42 @@ struct LessonInfo {
     }
 }
 
-private let appGroupId = "group.com.kpn2.baki"
-private let sharedDefaults = UserDefaults(suiteName: appGroupId)
+private let sharedDefaults = WidgetAccount.defaults
 private let jsonDecoder = JSONDecoder()
 
-private func getCredential(_ key: String) -> String {
-    sharedDefaults?.string(forKey: key) ?? ""
+// Each account's tokens and timetable copy are kept under `acct.<id>.` keys by the watch app.
+
+private func accountKey(_ name: String, _ accountID: String) -> String {
+    "acct.\(accountID).\(name)"
 }
 
-private func saveCredential(_ val: String, key: String) {
-    sharedDefaults?.set(val, forKey: key)
+private func getCredential(_ key: String, account accountID: String) -> String {
+    sharedDefaults?.string(forKey: accountKey(key, accountID)) ?? ""
 }
 
-private func saveTokenExpiry(from json: [String: Any]) {
+private func saveCredential(_ val: String, key: String, account accountID: String) {
+    sharedDefaults?.set(val, forKey: accountKey(key, accountID))
+}
+
+private func saveTokenExpiry(from json: [String: Any], account accountID: String) {
     let expiresIn = (json["expires_in"] as? TimeInterval) ?? (json["expires_in"] as? Int).map(TimeInterval.init)
     if let expiresIn, expiresIn > 0 {
-        sharedDefaults?.set(Date(timeIntervalSinceNow: expiresIn).timeIntervalSince1970, forKey: "tokenExpiresAt")
+        sharedDefaults?.set(Date(timeIntervalSinceNow: expiresIn).timeIntervalSince1970,
+                            forKey: accountKey("tokenExpiresAt", accountID))
     }
 }
 
-private func loadCachedTimetable() -> TimetableResponse? {
-    guard let data = sharedDefaults?.data(forKey: "cachedTimetable") else { return nil }
+private func loadCachedTimetable(account accountID: String) -> TimetableResponse? {
+    guard let data = sharedDefaults?.data(forKey: accountKey("cachedTimetable", accountID)) else { return nil }
     return try? jsonDecoder.decode(TimetableResponse.self, from: data)
 }
 
-private func saveCachedTimetable(_ data: Data) {
-    sharedDefaults?.set(data, forKey: "cachedTimetable")
+private func saveCachedTimetable(_ data: Data, account accountID: String) {
+    sharedDefaults?.set(data, forKey: accountKey("cachedTimetable", accountID))
 }
 
-private func cachedOr(_ error: String) -> (response: TimetableResponse?, error: String?) {
-    if let cached = loadCachedTimetable() {
+private func cachedOr(_ error: String, account accountID: String) -> (response: TimetableResponse?, error: String?) {
+    if let cached = loadCachedTimetable(account: accountID) {
         return (cached, nil)
     }
     return (nil, error)
@@ -293,7 +299,7 @@ private enum WidgetFetchResult {
     case failed
 }
 
-private func requestTimetable(_ url: URL, bearer: String) async -> WidgetFetchResult {
+private func requestTimetable(_ url: URL, bearer: String, account accountID: String) async -> WidgetFetchResult {
     var request = URLRequest(url: url)
     request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
     request.setValue("cs-CZ,cs;q=0.9", forHTTPHeaderField: "Accept-Language")
@@ -308,12 +314,12 @@ private func requestTimetable(_ url: URL, bearer: String) async -> WidgetFetchRe
           let decoded = try? jsonDecoder.decode(TimetableResponse.self, from: data) else {
         return .failed
     }
-    saveCachedTimetable(data)
+    saveCachedTimetable(data, account: accountID)
     return .success(decoded)
 }
 
-/// Refreshes the access token for the widget. Concurrent timeline reloads share one refresh,
-/// because the server rotates the refresh token and a second request with the old one would fail.
+/// Refreshes an account's access token for the widget. Concurrent timeline reloads share one refresh per
+/// account, because the server rotates the refresh token and a second request with the old one would fail.
 private actor WidgetAuthRefresher {
     static let shared = WidgetAuthRefresher()
 
@@ -323,24 +329,24 @@ private actor WidgetAuthRefresher {
         case failed(String)
     }
 
-    private var inFlight: Task<RefreshResult, Never>?
+    private var inFlight: [String: Task<RefreshResult, Never>] = [:]
 
-    func refresh(baseURL: String, failingToken: String?) async -> RefreshResult {
-        if let inFlight {
-            return await inFlight.value
+    func refresh(account accountID: String, baseURL: String, failingToken: String?) async -> RefreshResult {
+        if let task = inFlight[accountID] {
+            return await task.value
         }
-        let bearer = getCredential("bearer")
+        let bearer = getCredential("bearer", account: accountID)
         if let failingToken, !bearer.isEmpty, bearer != failingToken {
             return .refreshed(bearer)
         }
-        let task = Task { await Self.performRefresh(baseURL: baseURL) }
-        inFlight = task
-        defer { inFlight = nil }
+        let task = Task { await Self.performRefresh(account: accountID, baseURL: baseURL) }
+        inFlight[accountID] = task
+        defer { inFlight[accountID] = nil }
         return await task.value
     }
 
-    private static func performRefresh(baseURL: String) async -> RefreshResult {
-        let refreshToken = getCredential("refreshToken")
+    private static func performRefresh(account accountID: String, baseURL: String) async -> RefreshResult {
+        let refreshToken = getCredential("refreshToken", account: accountID)
         guard !refreshToken.isEmpty, let loginURL = URL(string: baseURL + "/api/login") else {
             return .unauthorized
         }
@@ -360,8 +366,8 @@ private actor WidgetAuthRefresher {
         }
         if http.statusCode == 400 || http.statusCode == 401 {
             // The app may have rotated the refresh token meanwhile; then its new bearer is valid.
-            let latestRefresh = getCredential("refreshToken")
-            let latestBearer = getCredential("bearer")
+            let latestRefresh = getCredential("refreshToken", account: accountID)
+            let latestBearer = getCredential("bearer", account: accountID)
             if !latestRefresh.isEmpty, latestRefresh != refreshToken, !latestBearer.isEmpty {
                 return .refreshed(latestBearer)
             }
@@ -372,56 +378,60 @@ private actor WidgetAuthRefresher {
               let newBearer = json["access_token"] as? String, !newBearer.isEmpty else {
             return .failed("Chyba přihlášení (\(http.statusCode))")
         }
-        saveCredential(newBearer, key: "bearer")
+        saveCredential(newBearer, key: "bearer", account: accountID)
         if let newRefresh = json["refresh_token"] as? String, !newRefresh.isEmpty {
-            saveCredential(newRefresh, key: "refreshToken")
+            saveCredential(newRefresh, key: "refreshToken", account: accountID)
         }
-        saveTokenExpiry(from: json)
+        saveTokenExpiry(from: json, account: accountID)
         return .refreshed(newBearer)
     }
 }
 
-private func fetchTimetableResponse() async -> (response: TimetableResponse?, error: String?) {
-    let baseURL = getCredential("baseURL")
+private func fetchTimetableResponse(for account: WidgetAccount?) async -> (response: TimetableResponse?, error: String?) {
+    guard let account else { return (nil, "Přihlaste se v aplikaci") }
+    let id = account.id
+    let baseURL = account.baseURL
     guard let parsedBase = URL(string: baseURL),
           let scheme = parsedBase.scheme?.lowercased(),
           scheme == "http" || scheme == "https",
           !(parsedBase.host?.isEmpty ?? true),
-          !getCredential("refreshToken").isEmpty else {
-        return cachedOr("Přihlaste se v aplikaci")
+          !getCredential("refreshToken", account: id).isEmpty else {
+        return cachedOr("Přihlaste se v aplikaci", account: id)
     }
 
     let queryDate = dayDateFormatter.string(from: timetableAnchorDate(now: Date()))
     guard let ttURL = URL(string: baseURL + "/api/3/timetable/actual?date=\(queryDate)") else {
-        return (loadCachedTimetable(), "Chybná URL")
+        return (loadCachedTimetable(account: id), "Chybná URL")
     }
 
-    let initialBearer = getCredential("bearer")
+    let initialBearer = getCredential("bearer", account: id)
 
     if !initialBearer.isEmpty {
-        switch await requestTimetable(ttURL, bearer: initialBearer) {
+        switch await requestTimetable(ttURL, bearer: initialBearer, account: id) {
         case .success(let decoded):
             return (decoded, nil)
         case .failed:
-            return cachedOr("Chyba sítě")
+            return cachedOr("Chyba sítě", account: id)
         case .unauthorized:
             break
         }
     }
 
-    switch await WidgetAuthRefresher.shared.refresh(baseURL: baseURL, failingToken: initialBearer.isEmpty ? nil : initialBearer) {
+    switch await WidgetAuthRefresher.shared.refresh(
+        account: id, baseURL: baseURL, failingToken: initialBearer.isEmpty ? nil : initialBearer
+    ) {
     case .unauthorized:
         return (nil, "Přihlaste se znovu")
     case .failed(let message):
-        return cachedOr(message)
+        return cachedOr(message, account: id)
     case .refreshed(let freshBearer):
-        switch await requestTimetable(ttURL, bearer: freshBearer) {
+        switch await requestTimetable(ttURL, bearer: freshBearer, account: id) {
         case .success(let decoded):
             return (decoded, nil)
         case .unauthorized:
             return (nil, "Přihlaste se znovu")
         case .failed:
-            return cachedOr("Chyba rozvrhu")
+            return cachedOr("Chyba rozvrhu", account: id)
         }
     }
 }
@@ -581,8 +591,9 @@ struct Provider: AppIntentTimelineProvider {
         }
 
         let now = Date()
+        let account = WidgetAccount.resolve(configuration)
 
-        if let cached = loadCachedTimetable() {
+        if let account, let cached = loadCachedTimetable(account: account.id) {
             let lookup = TimetableLookup(cached)
             let cachedLessons = lessons(on: now, in: cached, lookup: lookup)
             if !cachedLessons.isEmpty {
@@ -591,7 +602,7 @@ struct Provider: AppIntentTimelineProvider {
             }
         }
 
-        let (resOpt, msg) = await fetchTimetableResponse()
+        let (resOpt, msg) = await fetchTimetableResponse(for: account)
         guard let res = resOpt else {
             return SimpleEntry(date: now, configuration: configuration, idle: .info(msg ?? "Žádné hodiny"))
         }
@@ -672,7 +683,7 @@ struct Provider: AppIntentTimelineProvider {
     }
 
     func timeline(for configuration: ConfigurationAppIntent, in context: Context) async -> Timeline<SimpleEntry> {
-        let (responseOpt, errorMsg) = await fetchTimetableResponse()
+        let (responseOpt, errorMsg) = await fetchTimetableResponse(for: WidgetAccount.resolve(configuration))
         let now = Date()
 
         guard let response = responseOpt else {
@@ -737,8 +748,19 @@ struct Provider: AppIntentTimelineProvider {
         return Timeline(entries: uniqueEntries, policy: .after(reloadDate))
     }
 
+    /// watchOS offers complications as ready-made setups: with several accounts, one following the open
+    /// account and one for each account.
     func recommendations() -> [AppIntentRecommendation<ConfigurationAppIntent>] {
-        [AppIntentRecommendation(intent: ConfigurationAppIntent(), description: "Příští hodina")]
+        let accounts = WidgetAccount.all
+        let following = AppIntentRecommendation(intent: ConfigurationAppIntent(), description: "Příští hodina")
+        guard accounts.count > 1 else { return [following] }
+        return [AppIntentRecommendation(intent: ConfigurationAppIntent(), description: "Příští hodina (otevřený účet)")]
+            + accounts.map { account in
+                AppIntentRecommendation(
+                    intent: ConfigurationAppIntent(account: AccountEntity(account)),
+                    description: "Příští hodina – \(account.title)"
+                )
+            }
     }
 }
 

@@ -833,38 +833,53 @@ private struct HTMLBodyText: View {
     }
 }
 
+/// A message's attachments as cards under their own title.
 struct AttachmentsSection: View {
     let attachments: [KomensAttachment]
 
-    @State private var previewURL: URL?
-    @State private var downloading: Set<String> = []
-    @State private var downloadFailed = false
+    static func title(count: Int) -> String {
+        count == 1 ? "Příloha" : "Přílohy (\(count))"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(attachments.count == 1 ? "Příloha" : "Přílohy (\(attachments.count))")
+            Text(Self.title(count: attachments.count))
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.secondary)
 
             ForEach(attachments) { attachment in
-                Button {
-                    Task { await open(attachment) }
-                } label: {
-                    AttachmentRow(attachment: attachment, isDownloading: downloading.contains(attachment.id))
-                }
-                .buttonStyle(.plain)
-                .disabled(downloading.contains(attachment.id))
+                AttachmentButton(attachment: attachment, isCard: true)
             }
         }
+    }
+}
+
+/// An attachment that downloads and previews itself when tapped: a card, or a plain list row.
+struct AttachmentButton: View {
+    let attachment: KomensAttachment
+    var isCard = false
+
+    @State private var previewURL: URL?
+    @State private var isDownloading = false
+    @State private var downloadFailed = false
+
+    var body: some View {
+        Button {
+            Task { await open() }
+        } label: {
+            AttachmentRow(attachment: attachment, isDownloading: isDownloading, isCard: isCard)
+        }
+        .buttonStyle(.plain)
+        .disabled(isDownloading)
         .quickLookPreview($previewURL)
         .alert("Přílohu se nepodařilo stáhnout", isPresented: $downloadFailed) {
             Button("OK", role: .cancel) {}
         }
     }
 
-    private func open(_ attachment: KomensAttachment) async {
-        downloading.insert(attachment.id)
-        defer { downloading.remove(attachment.id) }
+    private func open() async {
+        isDownloading = true
+        defer { isDownloading = false }
         do {
             previewURL = try await BakiClient.shared.downloadAttachment(attachment)
         } catch {
@@ -876,6 +891,7 @@ struct AttachmentsSection: View {
 private struct AttachmentRow: View {
     let attachment: KomensAttachment
     let isDownloading: Bool
+    let isCard: Bool
 
     private var name: String { attachment.name?.nonEmptyTrimmed ?? "Příloha" }
 
@@ -894,6 +910,21 @@ private struct AttachmentRow: View {
     }
 
     var body: some View {
+        Group {
+            if isCard {
+                content
+                    .padding(12)
+                    .cardBackground()
+            } else {
+                content
+            }
+        }
+        .contentShape(.rect(cornerRadius: 14))
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Otevře přílohu")
+    }
+
+    private var content: some View {
         HStack(spacing: 12) {
             Image(systemName: icon)
                 .font(.title3)
@@ -922,11 +953,6 @@ private struct AttachmentRow: View {
                     .foregroundStyle(.tint)
             }
         }
-        .padding(12)
-        .cardBackground()
-        .contentShape(.rect(cornerRadius: 14))
-        .accessibilityElement(children: .combine)
-        .accessibilityHint("Otevře přílohu")
     }
 }
 

@@ -5,64 +5,189 @@ import UserNotifications
 import UIKit
 #endif
 
+/// Decides what the window shows: sign-in, the account picker, or the open account's app (`main`),
+/// which is rebuilt from scratch whenever another account opens.
 struct RootView<Main: View>: View {
-    enum AuthState {
-        case checking
-        case authenticated
-        case unauthenticated
+    enum Route: Hashable {
+        case starting
+        case picker
+        /// Sign-in, filled in for the account whose saved login stopped working.
+        case signIn(accountID: String?)
+        case main(accountID: String)
     }
 
-    @State private var authState: AuthState = .checking
+    @State private var route: Route = .starting
+    @State private var accounts = AccountList.shared
+    /// The account that was showing before switching to one that has to sign in again, so cancelling
+    /// that sign-in goes back to it.
+    @State private var previousAccountID: String?
     /// The signed-in app: tabs on iOS, the sidebar window on the Mac.
     @ViewBuilder let main: () -> Main
 
     var body: some View {
         Group {
-            switch authState {
-            case .checking:
+            switch route {
+            case .starting:
                 ProgressView()
-                    .task {
-                        await checkAuth()
-                    }
+                    .task { start() }
 
-            case .authenticated:
-                main()
-
-            case .unauthenticated:
+            case .picker:
                 NavigationStack {
-                    LoginScreen()
+                    AccountPickerScreen(onSelect: open) {
+                        route = .signIn(accountID: nil)
+                    }
                 }
+
+            case .signIn(let accountID):
+                NavigationStack {
+                    LoginScreen(
+                        prefill: accountID.flatMap(AccountStore.account(id:)),
+                        onCancel: hasOtherAccounts(than: accountID) ? { cancelSignIn(for: accountID) } : nil
+                    )
+                }
+
+            case .main:
+                main()
+                    .tint(accounts.activeAccount?.color?.color)
             }
         }
-        .id(authState)
-        .task {
-            for await _ in NotificationCenter.default.notifications(named: .bakiDidSignOut) {
-                authState = .unauthenticated
+        .id(route)
+        .onChange(of: accounts.activeID) { _, id in
+            activeAccountChanged(to: id)
+        }
+        .onChange(of: accounts.activeAccount?.needsSignIn) { _, needsSignIn in
+            if needsSignIn == true, case .main(let id) = route {
+                route = .signIn(accountID: id)
             }
         }
+        #if os(iOS)
+        // A tapped notification opens its account first.
+        .onChange(of: NotificationService.shared.pendingTarget) { _, target in
+            openAccount(of: target)
+        }
+        // New names, or a second account, change the labels the push server puts on notifications.
+        .onChange(of: accounts.accounts) {
+            Task { await PushService.shared.syncIfNeeded() }
+        }
+        #endif
         .task {
+            // Posted by the sign-in screen once the account it signed in to is open.
             for await _ in NotificationCenter.default.notifications(named: .bakiDidSignIn) {
-                authState = .authenticated
+                guard let id = AccountStore.activeAccountID else { continue }
                 #if os(iOS)
-                NotificationService.shared.scheduleBackgroundRefresh()
-                NotificationService.shared.startForegroundPolling()
+                NotificationService.shared.activeAccountDidChange()
                 #endif
+                show(id, refreshingSession: false)
             }
         }
     }
 
-    private func checkAuth() async {
-        guard CredentialStorage.hasValidSession else {
-            authState = .unauthenticated
+    private func start() {
+        #if os(iOS)
+        // Launched by tapping a notification: its account, whatever the launch setting says.
+        if let id = NotificationService.shared.pendingTarget?.accountID, AccountStore.account(id: id) != nil {
+            open(id, refreshingSession: true)
             return
         }
-
-        let success = await BakiClient.shared.refreshSession()
-        if success || CredentialStorage.hasValidSession {
-            authState = .authenticated
+        #endif
+        if AccountStore.accounts.isEmpty {
+            route = .signIn(accountID: nil)
+        } else if let id = AccountStore.launchAccountID {
+            open(id, refreshingSession: true)
         } else {
-            authState = .unauthenticated
+            route = .picker
         }
+    }
+
+    /// Makes the account the open one and shows it, or its sign-in if its login no longer works.
+    private func open(_ id: String) {
+        open(id, refreshingSession: false)
+    }
+
+    private func open(_ id: String, refreshingSession: Bool) {
+        guard let account = AccountStore.account(id: id) else {
+            route = AccountStore.accounts.isEmpty ? .signIn(accountID: nil) : .picker
+            return
+        }
+        let changed = AccountStore.activeAccountID != id
+        AccountStore.setActive(id)
+        #if os(iOS)
+        if changed {
+            NotificationService.shared.activeAccountDidChange()
+        }
+        #endif
+        if account.needsSignIn || !AccountCredentials(accountID: id).hasValidSession {
+            if case .main(let current) = route, current != id {
+                previousAccountID = current
+            }
+            route = .signIn(accountID: id)
+        } else {
+            show(id, refreshingSession: refreshingSession)
+        }
+    }
+
+    #if os(iOS)
+    private func openAccount(of target: NotificationTarget?) {
+        guard let id = target?.accountID, route != .starting else { return }
+        guard AccountStore.account(id: id) != nil else {
+            // The account was removed since.
+            NotificationService.shared.pendingTarget = nil
+            return
+        }
+        switch route {
+        case .main(let current) where current == id: return
+        case .signIn(let current) where current == id: return
+        default: open(id)
+        }
+    }
+    #endif
+
+    /// Shows the account's app right away, from cached data, and refreshes its login meanwhile. If the
+    /// school rejects the login, the account is marked and its sign-in replaces the app.
+    private func show(_ id: String, refreshingSession: Bool) {
+        previousAccountID = nil
+        route = .main(accountID: id)
+        let client = BakiClient.client(for: id)
+        Task {
+            if refreshingSession {
+                _ = await client.refreshSession()
+            } else {
+                await client.ensureFreshSession()
+            }
+            await client.refreshAccountProfile()
+        }
+    }
+
+    /// Follows switches made elsewhere (the account menu, settings) while an account's app is showing.
+    private func activeAccountChanged(to id: String?) {
+        guard case .main(let current) = route, id != current else { return }
+        if let id {
+            open(id)
+            return
+        }
+        // The open account was removed.
+        let remaining = AccountStore.accounts
+        if remaining.isEmpty {
+            route = .signIn(accountID: nil)
+        } else if remaining.count == 1 {
+            open(remaining[0].id)
+        } else {
+            route = .picker
+        }
+    }
+
+    private func cancelSignIn(for id: String?) {
+        if let previous = previousAccountID, previous != id,
+           let account = AccountStore.account(id: previous), !account.needsSignIn {
+            previousAccountID = nil
+            open(previous)
+        } else {
+            route = .picker
+        }
+    }
+
+    private func hasOtherAccounts(than id: String?) -> Bool {
+        AccountStore.accounts.contains { $0.id != id }
     }
 }
 
@@ -100,7 +225,7 @@ enum AppAppearance: String, CaseIterable, Identifiable {
 }
 
 /// Remembers each screen's view mode (and the last tab or section) across launches, when the user
-/// turned on "Pamatovat si poslední stav".
+/// turned on "Pamatovat si poslední stav". Saved separately for each account.
 enum SavedMode {
     /// The mode saved for a screen, or `fallback`.
     static func load<T: RawRepresentable>(_ key: String, default fallback: T) -> T where T.RawValue == String {
@@ -108,14 +233,14 @@ enum SavedMode {
     }
 
     static func save<T: RawRepresentable>(_ key: String, _ mode: T) where T.RawValue == String {
-        UserDefaults.standard.set(mode.rawValue, forKey: "mode.\(key)")
+        UserDefaults.standard.set(mode.rawValue, forKey: AccountDefaults.scoped("mode.\(key)"))
     }
 
     /// The value saved under `defaultsKey`, or `fallback` when restoring is off or nothing is saved.
     static func restored<T: RawRepresentable>(forKey defaultsKey: String, default fallback: T) -> T where T.RawValue == String {
         let defaults = UserDefaults.standard
-        guard defaults.bool(forKey: AppTab.restoreKey),
-              let raw = defaults.string(forKey: defaultsKey),
+        guard defaults.bool(forKey: AccountDefaults.scoped(AppTab.restoreKey)),
+              let raw = defaults.string(forKey: AccountDefaults.scoped(defaultsKey)),
               let value = T(rawValue: raw) else { return fallback }
         return value
     }
@@ -124,6 +249,7 @@ enum SavedMode {
 #if os(iOS)
 private enum MoreSection: String, CaseIterable, Identifiable, Hashable {
     case account
+    case accounts
     case absence
     case substitutions
     case events
@@ -145,6 +271,7 @@ private enum MoreSection: String, CaseIterable, Identifiable, Hashable {
     var title: String {
         switch self {
         case .account: return "Účet"
+        case .accounts: return "Účty"
         case .absence: return "Absence"
         case .substitutions: return "Suplování"
         case .events: return "Plán akcí"
@@ -163,6 +290,7 @@ private enum MoreSection: String, CaseIterable, Identifiable, Hashable {
     var systemImage: String {
         switch self {
         case .account: return "person.crop.circle"
+        case .accounts: return "person.2"
         case .absence: return "person.badge.clock"
         case .substitutions: return "arrow.triangle.2.circlepath"
         case .events: return "sparkles"
@@ -183,6 +311,8 @@ private enum MoreSection: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .account:
             UserProfileScreen(initialUser: user, onUserLoaded: onUserLoaded)
+        case .accounts:
+            AccountsSettingsScreen()
         case .absence:
             AbsenceScreen()
         case .substitutions:
@@ -260,7 +390,7 @@ struct MainTabView: View {
         }
         .duoPrefersTabBarCompression()
         .onChange(of: selection) {
-            UserDefaults.standard.set(selection.rawValue, forKey: AppTab.lastKey)
+            UserDefaults.standard.set(selection.rawValue, forKey: AccountDefaults.scoped(AppTab.lastKey))
         }
         // The new value, not the stored one: the screen showing the item may take it first.
         .onChange(of: notificationService.pendingTarget, initial: true) { _, target in
@@ -288,6 +418,8 @@ struct MainTabView: View {
     /// Switches to the tapped notification's screen. A target with an item is left for that screen,
     /// which opens the item and clears it.
     private func showNotificationTarget(_ target: NotificationTarget) {
+        // Another account's: `RootView` opens that account, whose tabs then show it.
+        guard notificationService.isForActiveAccount(target) else { return }
         if !target.opensItem {
             notificationService.pendingTarget = nil
         }
@@ -318,12 +450,18 @@ private struct MoreMenu: View {
     @Binding var user: UserInfo?
     var selection: Binding<MoreSection>?
 
+    @State private var showingAddAccount = false
+
     var body: some View {
         GroupedList {
             Section {
                 row(.account) {
                     MoreAccountRow(user: user)
                 }
+                .contextMenu {
+                    AccountSwitcherMenuItems(onAdd: { showingAddAccount = true })
+                }
+                sectionRow(.accounts)
             }
 
             Section("Škola") {
@@ -340,6 +478,19 @@ private struct MoreMenu: View {
         }
         .groupedList()
         .navigationTitle("Více")
+        .toolbar {
+            // Top-right like the other tabs' buttons. The ringed avatar is its own 44 pt circle, so the
+            // bar's glass is off; without it the bar still insets the item by the glass's padding, which
+            // the negative padding takes back so the avatar's edge lines up with the other buttons.
+            ToolbarItem(placement: .topBarTrailing) {
+                AccountSwitcherButton(onAdd: { showingAddAccount = true })
+                    .padding(.trailing, -10)
+            }
+            .sharedBackgroundVisibility(.hidden)
+        }
+        .sheet(isPresented: $showingAddAccount) {
+            AddAccountSheet()
+        }
         .task {
             guard user == nil else { return }
             user = try? await BakiClient.shared.fetchUser()
@@ -413,7 +564,7 @@ struct SettingsScreen: View {
     @State private var showingSignOutConfirmation = false
     @State private var notificationService = NotificationService.shared
     @AppStorage(AppAppearance.storageKey) private var appearance: AppAppearance = .system
-    @AppStorage(AppTab.restoreKey) private var restoreLastTab = false
+    @AppStorage(AccountDefaults.scoped(AppTab.restoreKey)) private var restoreLastTab = false
 
     var body: some View {
         GroupedList {
@@ -480,6 +631,10 @@ struct SettingsScreen: View {
                 CredentialStorage.signOut()
             }
             Button("Zrušit", role: .cancel) {}
+        } message: {
+            if AccountStore.accounts.count > 1, let account = AccountStore.activeAccount {
+                Text("Účet \(account.title) se odebere. Ostatní účty zůstanou přihlášené.")
+            }
         }
     }
 
@@ -550,6 +705,24 @@ struct SettingsScreen: View {
     private func openSystemSettings() {
         if let url = URL(string: UIApplication.openSettingsURLString) {
             UIApplication.shared.open(url)
+        }
+    }
+}
+
+/// The Účty screen: saved accounts, adding one, and which opens at launch.
+struct AccountsSettingsScreen: View {
+    @State private var accounts = AccountList.shared
+
+    var body: some View {
+        List {
+            AccountsSettingsSections()
+        }
+        .navigationTitle("Účty")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if accounts.accounts.count > 1 {
+                EditButton()
+            }
         }
     }
 }

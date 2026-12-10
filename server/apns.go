@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -31,9 +32,9 @@ type APNs struct {
 	key    *ecdsa.PrivateKey
 	client *http.Client
 
-	mu       sync.Mutex
-	jwt      string
-	jwtMade  time.Time
+	mu      sync.Mutex
+	jwt     string
+	jwtMade time.Time
 }
 
 func NewAPNs(cfg APNsConfig) (*APNs, error) {
@@ -94,9 +95,10 @@ var errDeadToken = fmt.Errorf("device token is no longer valid")
 // Target is what tapping a notification opens in the app: a screen and, when the notification is
 // about one item, that item. The app reads the same keys from its own local notifications.
 type Target struct {
-	Route string // marks, komens, noticeboard or timetable
-	ID    string // the mark or message
-	Day   string // the changed timetable day, 2006-01-02
+	Route   string // marks, komens, noticeboard or timetable
+	ID      string // the mark or message
+	Day     string // the changed timetable day, 2006-01-02
+	Account string // the app's account ID (see Device.AccountID)
 }
 
 func (a *APNs) Send(ctx context.Context, d Device, title, subtitle, body string, t Target) error {
@@ -104,9 +106,17 @@ func (a *APNs) Send(ctx context.Context, d Device, title, subtitle, body string,
 	if err != nil {
 		return err
 	}
+	t.Account = d.AccountID
 	host := "api.push.apple.com"
 	if d.Sandbox {
 		host = "api.sandbox.push.apple.com"
+	}
+	if d.Label != "" {
+		if subtitle != "" {
+			subtitle = d.Label + " · " + subtitle
+		} else {
+			subtitle = d.Label
+		}
 	}
 	alert := map[string]string{"title": title, "body": body}
 	if subtitle != "" {
@@ -117,10 +127,11 @@ func (a *APNs) Send(ctx context.Context, d Device, title, subtitle, body string,
 		"sound": "default",
 	}
 	if t.Route != "" {
-		aps["thread-id"] = t.Route
+		// Grouped by category and account, like the app's own notifications.
+		aps["thread-id"] = strings.TrimSuffix(t.Route+"."+t.Account, ".")
 	}
 	root := map[string]any{"aps": aps}
-	for key, value := range map[string]string{"route": t.Route, "id": t.ID, "day": t.Day} {
+	for key, value := range map[string]string{"route": t.Route, "id": t.ID, "day": t.Day, "account": t.Account} {
 		if value != "" {
 			root[key] = value
 		}

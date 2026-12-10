@@ -19,19 +19,23 @@ nonisolated struct NotificationTarget: Hashable, Sendable {
     var itemID: String? = nil
     /// The changed timetable day, `yyyy-MM-dd`.
     var day: String? = nil
+    /// The account it is about (`Account.id`); nil in notifications from older versions.
+    var accountID: String? = nil
 
     private enum Key {
         static let route = "route"
         static let itemID = "id"
         static let day = "day"
+        static let account = "account"
     }
 
     var opensItem: Bool { itemID != nil || day != nil }
 
-    init(route: NotificationRoute, itemID: String? = nil, day: String? = nil) {
+    init(route: NotificationRoute, itemID: String? = nil, day: String? = nil, accountID: String? = nil) {
         self.route = route
         self.itemID = itemID
         self.day = day
+        self.accountID = accountID
     }
 
     /// Reads a local notification's or a push's payload (the push server sends the same keys).
@@ -41,12 +45,18 @@ nonisolated struct NotificationTarget: Hashable, Sendable {
         self.route = route
         self.itemID = (userInfo[Key.itemID] as? String)?.nonEmptyTrimmed
         self.day = (userInfo[Key.day] as? String)?.nonEmptyTrimmed
+        self.accountID = (userInfo[Key.account] as? String)?.nonEmptyTrimmed
+    }
+
+    static func accountID(in userInfo: [AnyHashable: Any]) -> String? {
+        (userInfo[Key.account] as? String)?.nonEmptyTrimmed
     }
 
     var userInfo: [String: String] {
         var info = [Key.route: route.rawValue]
         info[Key.itemID] = itemID
         info[Key.day] = day
+        info[Key.account] = accountID
         return info
     }
 }
@@ -57,6 +67,8 @@ enum NotificationPreferenceKey {
     static let noticeboard = "notifications.noticeboard"
     static let timetable = "notifications.timetable"
     static let lastCheckDate = "notifications.lastCheckDate"
+    /// The account's unread Komens messages; the app badge adds them up over all accounts.
+    static let unreadKomens = "notifications.unreadKomens"
     static let didRequestInitialPermission = "notifications.didRequestInitialPermission"
 }
 
@@ -73,7 +85,12 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     /// screen there takes its item with `takePendingItem(for:)`.
     var pendingTarget: NotificationTarget?
     var authorizationStatus: UNAuthorizationStatus = .notDetermined
-    var isChecking = false
+    /// Accounts with a check running.
+    private(set) var checkingAccounts: Set<String> = []
+    /// Whether the open account is being checked.
+    var isChecking: Bool {
+        AccountStore.activeAccountID.map(checkingAccounts.contains) ?? false
+    }
     var marksEnabled: Bool {
         didSet { didUpdatePreference(marksEnabled, key: NotificationPreferenceKey.marks, category: .marks) }
     }
@@ -104,20 +121,57 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     }()
 
     private override init() {
-        UserDefaults.standard.register(defaults: [
-            NotificationPreferenceKey.marks: true,
-            NotificationPreferenceKey.komens: true,
-            NotificationPreferenceKey.noticeboard: true,
-            NotificationPreferenceKey.timetable: true
-        ])
-        let defaults = UserDefaults.standard
-        self.marksEnabled = defaults.bool(forKey: NotificationPreferenceKey.marks)
-        self.komensEnabled = defaults.bool(forKey: NotificationPreferenceKey.komens)
-        self.noticeboardEnabled = defaults.bool(forKey: NotificationPreferenceKey.noticeboard)
-        self.timetableEnabled = defaults.bool(forKey: NotificationPreferenceKey.timetable)
-        let ts = defaults.double(forKey: NotificationPreferenceKey.lastCheckDate)
-        self.lastCheckDate = ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+        self.marksEnabled = Self.storedPreference(NotificationPreferenceKey.marks)
+        self.komensEnabled = Self.storedPreference(NotificationPreferenceKey.komens)
+        self.noticeboardEnabled = Self.storedPreference(NotificationPreferenceKey.noticeboard)
+        self.timetableEnabled = Self.storedPreference(NotificationPreferenceKey.timetable)
+        self.lastCheckDate = Self.storedLastCheckDate()
         super.init()
+    }
+
+    // Categories, the last check and the snapshot are kept per account (see `AccountDefaults`).
+
+    /// On unless the open account turned it off.
+    private static func storedPreference(_ key: String) -> Bool {
+        UserDefaults.standard.object(forKey: AccountDefaults.scoped(key)) as? Bool ?? true
+    }
+
+    private static func storedLastCheckDate() -> Date? {
+        AccountStore.activeAccountID.flatMap(storedLastCheckDate(for:))
+    }
+
+    private static func storedLastCheckDate(for accountID: String) -> Date? {
+        let key = AccountDefaults.scoped(NotificationPreferenceKey.lastCheckDate, account: accountID)
+        let ts = UserDefaults.standard.double(forKey: key)
+        return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+    }
+
+    private func setLastCheckDate(_ date: Date, for accountID: String) {
+        let key = AccountDefaults.scoped(NotificationPreferenceKey.lastCheckDate, account: accountID)
+        UserDefaults.standard.set(date.timeIntervalSince1970, forKey: key)
+        if accountID == AccountStore.activeAccountID {
+            lastCheckDate = date
+        }
+    }
+
+    /// True while the open account's settings are being loaded, so loading them doesn't save them.
+    private var isLoadingAccount = false
+
+    /// Loads the newly opened account's settings and restarts checking for it.
+    func activeAccountDidChange() {
+        stopForegroundPolling()
+        isLoadingAccount = true
+        marksEnabled = Self.storedPreference(NotificationPreferenceKey.marks)
+        komensEnabled = Self.storedPreference(NotificationPreferenceKey.komens)
+        noticeboardEnabled = Self.storedPreference(NotificationPreferenceKey.noticeboard)
+        timetableEnabled = Self.storedPreference(NotificationPreferenceKey.timetable)
+        lastCheckDate = Self.storedLastCheckDate()
+        isLoadingAccount = false
+        if let target = pendingTarget, target.accountID != AccountStore.activeAccountID {
+            pendingTarget = nil
+        }
+        localCheckingDidChange()
+        Task { await seedBaselineIfNeeded() }
     }
 
     var anyCategoryEnabled: Bool {
@@ -128,9 +182,14 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         authorizationStatus == .authorized || authorizationStatus == .provisional
     }
 
+    /// Whether the tapped notification is about the open account (`RootView` switches to its account first).
+    func isForActiveAccount(_ target: NotificationTarget) -> Bool {
+        target.accountID == nil || target.accountID == AccountStore.activeAccountID
+    }
+
     /// The tapped notification's target if it opens an item on `route`'s screen, handed out once.
     func takePendingItem(for route: NotificationRoute) -> NotificationTarget? {
-        guard let target = pendingTarget, target.route == route, target.opensItem else { return nil }
+        guard let target = pendingTarget, target.route == route, target.opensItem, isForActiveAccount(target) else { return nil }
         pendingTarget = nil
         return target
     }
@@ -200,9 +259,25 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    /// Signed-in accounts the app checks itself: some category on, and no push server doing it for them.
+    private var locallyCheckedAccounts: [Account] {
+        AccountStore.accounts.filter { account in
+            !account.needsSignIn
+                && AccountCredentials(accountID: account.id).hasValidSession
+                && !PushService.shared.isConnected(account.id)
+                && Category.allCases.contains { isEnabled($0, for: account.id) }
+        }
+    }
+
+    /// Reschedules background refresh and restarts polling after accounts, categories or push changed.
+    func localCheckingDidChange() {
+        scheduleBackgroundRefresh()
+        startForegroundPolling()
+    }
+
     func scheduleBackgroundRefresh() {
-        // With a push server connected, it does the checking instead.
-        guard CredentialStorage.hasValidSession, anyCategoryEnabled, !PushService.shared.isConnected else {
+        // Accounts with a push server connected are checked by the server instead.
+        guard !locallyCheckedAccounts.isEmpty else {
             BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.refreshTaskIdentifier)
             return
         }
@@ -220,13 +295,13 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
 
     func startForegroundPolling() {
         stopForegroundPolling()
-        guard CredentialStorage.hasValidSession, anyCategoryEnabled, !PushService.shared.isConnected else { return }
+        guard !locallyCheckedAccounts.isEmpty else { return }
         foregroundPollingTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(120))
                 guard !Task.isCancelled, let self else { break }
-                guard !PushService.shared.isConnected, self.anyCategoryEnabled, self.isAuthorized else { continue }
-                await self.checkForUpdates(notify: true)
+                guard self.isAuthorized else { continue }
+                await self.checkAllAccounts(notify: true)
             }
         }
     }
@@ -241,7 +316,7 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
 
         let workTask = Task { @MainActor in
             await self.refreshAuthorizationStatus()
-            return await self.checkForUpdates(notify: true, isBackground: true)
+            return await self.checkAllAccounts(notify: true, isBackground: true)
         }
 
         task.expirationHandler = {
@@ -254,62 +329,97 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
 
     // MARK: - Session & Snapshot Lifecycle
 
-    func clearState() {
-        UserDefaults.standard.removeObject(forKey: Self.snapshotStorageKey)
-        UserDefaults.standard.removeObject(forKey: NotificationPreferenceKey.lastCheckDate)
-        lastCheckDate = nil
-        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
-        UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
-        UNUserNotificationCenter.current().setBadgeCount(0)
-        stopForegroundPolling()
-        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.refreshTaskIdentifier)
+    /// After an account was removed (its settings and snapshot are already gone): drops its delivered
+    /// notifications, updates the badge and the checking for the rest.
+    func accountRemoved(_ accountID: String) {
+        if pendingTarget?.accountID == accountID {
+            pendingTarget = nil
+        }
+        if AccountStore.activeAccountID == nil {
+            lastCheckDate = nil
+        }
+        let center = UNUserNotificationCenter.current()
+        if AccountStore.accounts.isEmpty {
+            center.removeAllDeliveredNotifications()
+            center.removeAllPendingNotificationRequests()
+        } else {
+            Task {
+                let ids = await center.deliveredNotifications()
+                    .filter { NotificationTarget.accountID(in: $0.request.content.userInfo) == accountID }
+                    .map(\.request.identifier)
+                center.removeDeliveredNotifications(withIdentifiers: ids)
+            }
+        }
+        Task { await refreshBadge() }
+        localCheckingDidChange()
     }
 
-    private func updateBadgeCount(_ count: Int) async {
-        try? await UNUserNotificationCenter.current().setBadgeCount(max(0, count))
+    /// The app badge: unread Komens messages of all accounts together.
+    private func setUnreadCount(_ count: Int, for accountID: String) async {
+        UserDefaults.standard.set(max(0, count), forKey: AccountDefaults.scoped(NotificationPreferenceKey.unreadKomens, account: accountID))
+        await refreshBadge()
     }
 
-    /// True while a check started in `generation` is still wanted: not cancelled, and the user hasn't
-    /// signed out or in again meanwhile.
-    private func isCurrent(_ generation: Int) -> Bool {
-        !Task.isCancelled && BakiClient.shared.sessionGeneration == generation && CredentialStorage.hasValidSession
+    private func refreshBadge() async {
+        let total = AccountStore.accounts.reduce(0) { sum, account in
+            sum + UserDefaults.standard.integer(forKey: AccountDefaults.scoped(NotificationPreferenceKey.unreadKomens, account: account.id))
+        }
+        try? await UNUserNotificationCenter.current().setBadgeCount(total)
+    }
+
+    /// True while a check started at `stamp` is still wanted: not cancelled, and the account hasn't
+    /// signed in again or been removed meanwhile.
+    private func isCurrent(_ stamp: BakiClient.SessionStamp, client: BakiClient) -> Bool {
+        guard let accountID = stamp.accountID else { return false }
+        return !Task.isCancelled
+            && client.sessionStamp == stamp
+            && AccountCredentials(accountID: accountID).hasValidSession
     }
 
     // MARK: - Foreground Recording (prevents duplicate alerts for items already viewed in-app)
 
-    func recordMarks(_ response: MarksResponse) {
-        var snapshot = loadSnapshot()
+    func recordMarks(_ response: MarksResponse, accountID: String) {
+        var snapshot = loadSnapshot(for: accountID)
         let ids = response.subjects.flatMap { $0.marks.map(\.id) }
         snapshot.seenMarkIds = (snapshot.seenMarkIds ?? []).union(ids)
-        saveSnapshot(snapshot)
+        saveSnapshot(snapshot, for: accountID)
     }
 
-    func recordMessages(_ messages: [KomensMessage], type: BakiClient.MessageType) {
-        var snapshot = loadSnapshot()
+    func recordMessages(_ messages: [KomensMessage], type: BakiClient.MessageType, accountID: String) {
+        var snapshot = loadSnapshot(for: accountID)
         let ids = messages.map(\.id)
         switch type {
         case .received:
             snapshot.seenKomensIds = (snapshot.seenKomensIds ?? []).union(ids)
             let unreadCount = messages.filter(\.isUnread).count
-            Task { await updateBadgeCount(unreadCount) }
+            Task { await setUnreadCount(unreadCount, for: accountID) }
         case .noticeboard:
             snapshot.seenNoticeboardIds = (snapshot.seenNoticeboardIds ?? []).union(ids)
         default:
             return
         }
-        saveSnapshot(snapshot)
+        saveSnapshot(snapshot, for: accountID)
     }
 
-    func recordTimetable(_ response: TimetableResponse) {
-        var snapshot = loadSnapshot()
+    func recordTimetable(_ response: TimetableResponse, accountID: String) {
+        var snapshot = loadSnapshot(for: accountID)
         Self.absorb(Self.upcomingDays(in: [response]), into: &snapshot)
-        saveSnapshot(snapshot)
+        saveSnapshot(snapshot, for: accountID)
     }
 
     // MARK: - Baseline Seeding & Update Checking
 
     private enum Category: CaseIterable {
         case marks, komens, noticeboard, timetable
+
+        var preferenceKey: String {
+            switch self {
+            case .marks: return NotificationPreferenceKey.marks
+            case .komens: return NotificationPreferenceKey.komens
+            case .noticeboard: return NotificationPreferenceKey.noticeboard
+            case .timetable: return NotificationPreferenceKey.timetable
+            }
+        }
     }
 
     private func isEnabled(_ category: Category) -> Bool {
@@ -319,6 +429,19 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         case .noticeboard: return noticeboardEnabled
         case .timetable: return timetableEnabled
         }
+    }
+
+    /// The category setting of any account (the open one's from its properties).
+    private func isEnabled(_ category: Category, for accountID: String) -> Bool {
+        if accountID == AccountStore.activeAccountID { return isEnabled(category) }
+        let key = AccountDefaults.scoped(category.preferenceKey, account: accountID)
+        return UserDefaults.standard.object(forKey: key) as? Bool ?? true
+    }
+
+    /// The account's categories, for registering it with the push server.
+    func enabledCategories(for accountID: String) -> (marks: Bool, komens: Bool, noticeboard: Bool, timetable: Bool) {
+        (isEnabled(.marks, for: accountID), isEnabled(.komens, for: accountID),
+         isEnabled(.noticeboard, for: accountID), isEnabled(.timetable, for: accountID))
     }
 
     /// Whether the snapshot already knows what this category looked like, so new items can be told apart.
@@ -332,9 +455,9 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private func didUpdatePreference(_ enabled: Bool, key: String, category: Category) {
-        UserDefaults.standard.set(enabled, forKey: key)
-        scheduleBackgroundRefresh()
-        startForegroundPolling()
+        guard !isLoadingAccount else { return }
+        UserDefaults.standard.set(enabled, forKey: AccountDefaults.scoped(key))
+        localCheckingDidChange()
         if enabled {
             Task { await seedCategoryIfNeeded(category) }
         } else {
@@ -343,7 +466,8 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private func clearCategorySnapshot(_ category: Category) {
-        var snapshot = loadSnapshot()
+        guard let accountID = AccountStore.activeAccountID else { return }
+        var snapshot = loadSnapshot(for: accountID)
         switch category {
         case .marks:
             snapshot.seenMarkIds = nil
@@ -354,40 +478,68 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         case .timetable:
             snapshot.timetableDays = nil
         }
-        saveSnapshot(snapshot)
+        saveSnapshot(snapshot, for: accountID)
     }
 
+    /// Fetches the open account's enabled categories that have no snapshot yet, so later checks can
+    /// tell what's new. (Other accounts get theirs on their first check, which notifies nothing.)
     func seedBaselineIfNeeded() async {
-        guard CredentialStorage.hasValidSession else { return }
-        let snapshot = loadSnapshot()
+        guard let accountID = AccountStore.activeAccountID,
+              AccountCredentials(accountID: accountID).hasValidSession else { return }
+        let snapshot = loadSnapshot(for: accountID)
         guard Category.allCases.contains(where: { isEnabled($0) && !Self.hasBaseline(for: $0, in: snapshot) }) else { return }
-        _ = await checkForUpdates(notify: false)
+        _ = await checkForUpdates(accountID: accountID, notify: false, isBackground: false)
     }
 
     private func seedCategoryIfNeeded(_ category: Category) async {
-        guard CredentialStorage.hasValidSession, !Self.hasBaseline(for: category, in: loadSnapshot()) else { return }
-        let generation = BakiClient.shared.sessionGeneration
-        for fetch in fetches(for: category, timeout: nil, updatesWidget: true) {
+        guard let accountID = AccountStore.activeAccountID,
+              AccountCredentials(accountID: accountID).hasValidSession,
+              !Self.hasBaseline(for: category, in: loadSnapshot(for: accountID)) else { return }
+        let client = BakiClient.client(for: accountID)
+        let stamp = client.sessionStamp
+        for fetch in fetches(for: category, client: client, timeout: nil, updatesWidget: true) {
             let outcome = await fetch()
-            guard isCurrent(generation) else { return }
+            guard isCurrent(stamp, client: client) else { return }
             switch outcome {
-            case .marks(let response?): recordMarks(response)
-            case .komens(let messages?): recordMessages(messages, type: .received)
-            case .noticeboard(let messages?): recordMessages(messages, type: .noticeboard)
-            case .timetableWeek(let response?): recordTimetable(response)
+            case .marks(let response?): recordMarks(response, accountID: accountID)
+            case .komens(let messages?): recordMessages(messages, type: .received, accountID: accountID)
+            case .noticeboard(let messages?): recordMessages(messages, type: .noticeboard, accountID: accountID)
+            case .timetableWeek(let response?): recordTimetable(response, accountID: accountID)
             default: break
             }
         }
     }
 
-    /// Refreshes the notification permission state, then checks for updates if the last check is
-    /// older than a minute. Background refreshes are scheduled by iOS and can be spaced far apart,
-    /// so this runs whenever the app comes to the foreground.
+    /// Refreshes the notification permission state, then checks every account last checked over a
+    /// minute ago. Background refreshes are scheduled by iOS and can be spaced far apart, so this runs
+    /// whenever the app comes to the foreground.
     func checkOnForegroundIfStale() async {
         await refreshAuthorizationStatus()
-        guard anyCategoryEnabled, isAuthorized, !PushService.shared.isConnected else { return }
-        if let lastCheckDate, Date().timeIntervalSince(lastCheckDate) < 60 { return }
-        await checkForUpdates(notify: true)
+        guard isAuthorized else { return }
+        await checkAllAccounts(notify: true, staleAfter: 60)
+    }
+
+    /// Checks every account the app checks itself, at the same time. Returns whether all went fine:
+    /// false if an account's check fetched nothing.
+    @discardableResult
+    func checkAllAccounts(notify: Bool, isBackground: Bool = false, staleAfter: TimeInterval? = nil) async -> Bool {
+        let now = Date()
+        let accountIDs = locallyCheckedAccounts.map(\.id).filter { id in
+            guard let staleAfter, let last = Self.storedLastCheckDate(for: id) else { return true }
+            return now.timeIntervalSince(last) >= staleAfter
+        }
+        return await withTaskGroup(of: Bool.self) { group in
+            for accountID in accountIDs {
+                group.addTask {
+                    await self.checkForUpdates(accountID: accountID, notify: notify, isBackground: isBackground)
+                }
+            }
+            var allSucceeded = true
+            for await succeeded in group where !succeeded {
+                allSucceeded = false
+            }
+            return allSucceeded
+        }
     }
 
     /// One finished fetch of a check; nil means it failed.
@@ -404,17 +556,17 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     /// The downloads behind one category. They bypass the cache (a failure must not look like "nothing
     /// new") and don't mark anything as seen. The timetable covers this week and next; `updatesWidget`
     /// lets the week the widget shows (next week from Saturday on) refresh its copy.
-    private func fetches(for category: Category, timeout: TimeInterval?, updatesWidget: Bool) -> [Fetch] {
+    private func fetches(for category: Category, client: BakiClient, timeout: TimeInterval?, updatesWidget: Bool) -> [Fetch] {
         switch category {
         case .marks:
-            return [{ .marks(try? await BakiClient.shared.fetchMarks(timeout: timeout, forBackgroundCheck: true)) }]
+            return [{ .marks(try? await client.fetchMarks(timeout: timeout, forBackgroundCheck: true)) }]
         case .komens:
             return [{
-                .komens(try? await BakiClient.shared.fetchMessages(type: .received, timeout: timeout, forBackgroundCheck: true))
+                .komens(try? await client.fetchMessages(type: .received, timeout: timeout, forBackgroundCheck: true))
             }]
         case .noticeboard:
             return [{
-                .noticeboard(try? await BakiClient.shared.fetchMessages(type: .noticeboard, timeout: timeout, forBackgroundCheck: true))
+                .noticeboard(try? await client.fetchMessages(type: .noticeboard, timeout: timeout, forBackgroundCheck: true))
             }]
         case .timetable:
             let now = Date()
@@ -425,7 +577,7 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
             }
             return weeks.map { week -> Fetch in
                 {
-                    .timetableWeek(try? await BakiClient.shared.fetchTimetable(
+                    .timetableWeek(try? await client.fetchTimetable(
                         date: week.date,
                         updatesCache: updatesWidget && week.isWidgetWeek,
                         timeout: timeout,
@@ -446,26 +598,36 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         var day: String? = nil
     }
 
-    /// Fetches every enabled category, diffs it against the snapshot and posts notifications for what's
-    /// new (when `notify` is set and allowed). Returns whether anything was fetched.
+    /// Checks the open account now (the button in Settings).
     @discardableResult
-    func checkForUpdates(notify: Bool, isBackground: Bool = false) async -> Bool {
-        guard !isChecking, CredentialStorage.hasValidSession else { return false }
+    func checkForUpdates(notify: Bool) async -> Bool {
+        guard let accountID = AccountStore.activeAccountID else { return false }
+        return await checkForUpdates(accountID: accountID, notify: notify, isBackground: false)
+    }
 
-        let generation = BakiClient.shared.sessionGeneration
-        isChecking = true
-        defer { isChecking = false }
+    /// Fetches the account's enabled categories, diffs them against its snapshot and posts notifications
+    /// for what's new (when `notify` is set and allowed). Returns whether anything was fetched.
+    private func checkForUpdates(accountID: String, notify: Bool, isBackground: Bool) async -> Bool {
+        guard !checkingAccounts.contains(accountID),
+              AccountCredentials(accountID: accountID).hasValidSession else { return false }
 
-        let categories = Category.allCases.filter(isEnabled)
+        let client = BakiClient.client(for: accountID)
+        let generation = client.sessionStamp
+        checkingAccounts.insert(accountID)
+        defer { checkingAccounts.remove(accountID) }
+
+        let categories = Category.allCases.filter { isEnabled($0, for: accountID) }
         guard !categories.isEmpty else { return true }
         let canDeliverAlerts = notify && isAuthorized
 
         // Refresh the bearer token once up front if it is expired/expiring so parallel
         // fetches don't all hit 401 and double round-trip latency in the background.
-        await BakiClient.shared.ensureFreshSession()
+        await client.ensureFreshSession()
 
         let timeout: TimeInterval? = isBackground ? 8 : nil
-        let allFetches = categories.flatMap { fetches(for: $0, timeout: timeout, updatesWidget: !isBackground) }
+        let allFetches = categories.flatMap {
+            fetches(for: $0, client: client, timeout: timeout, updatesWidget: !isBackground)
+        }
 
         var marks: MarksResponse?
         var komens: [KomensMessage]?
@@ -500,9 +662,9 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
             group.cancelAll()
         }
 
-        guard isCurrent(generation) else { return false }
+        guard isCurrent(generation, client: client) else { return false }
 
-        var snapshot = loadSnapshot()
+        var snapshot = loadSnapshot(for: accountID)
         var pending: [PendingNotification] = []
         if let marks {
             pending += processMarks(marks, snapshot: &snapshot, notify: canDeliverAlerts)
@@ -516,25 +678,24 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         if !timetableWeeks.isEmpty {
             pending += processTimetable(timetableWeeks, snapshot: &snapshot, notify: canDeliverAlerts)
         }
-        saveSnapshot(snapshot)
+        saveSnapshot(snapshot, for: accountID)
 
         let anyFetchSucceeded = marks != nil || komens != nil || noticeboard != nil || !timetableWeeks.isEmpty
         if anyFetchSucceeded {
-            let now = Date()
-            lastCheckDate = now
-            UserDefaults.standard.set(now.timeIntervalSince1970, forKey: NotificationPreferenceKey.lastCheckDate)
+            setLastCheckDate(Date(), for: accountID)
         }
 
         if let komens {
-            guard isCurrent(generation) else { return false }
-            await updateBadgeCount(komens.filter(\.isUnread).count)
+            guard isCurrent(generation, client: client) else { return false }
+            await setUnreadCount(komens.filter(\.isUnread).count, for: accountID)
         }
 
         // Await every notification handoff to UNUserNotificationCenter before returning so iOS
         // doesn't suspend the background process before the XPC delivery completes.
+        let label = Self.notificationLabel(for: accountID)
         for item in pending {
-            guard isCurrent(generation) else { return false }
-            await postNotification(item)
+            guard isCurrent(generation, client: client) else { return false }
+            await postNotification(item, accountID: accountID, label: label)
         }
 
         return anyFetchSucceeded
@@ -738,19 +899,28 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
 
     // MARK: - UNUserNotificationCenter Posting & Delegate
 
-    private func postNotification(_ item: PendingNotification) async {
+    /// The account's name, put before the subtitle of its notifications once there are several accounts
+    /// (the push server does the same).
+    private static func notificationLabel(for accountID: String) -> String? {
+        guard AccountStore.accounts.count > 1 else { return nil }
+        return AccountStore.account(id: accountID)?.title
+    }
+
+    private func postNotification(_ item: PendingNotification, accountID: String, label: String?) async {
         let content = UNMutableNotificationContent()
         content.title = item.title
-        if let subtitle = item.subtitle, !subtitle.isEmpty {
+        let subtitle = [label, item.subtitle].compactMap { $0?.nonEmptyTrimmed }.joined(separator: " · ")
+        if !subtitle.isEmpty {
             content.subtitle = subtitle
         }
         content.body = item.body
         content.sound = .default
-        content.threadIdentifier = item.route.rawValue
-        content.userInfo = NotificationTarget(route: item.route, itemID: item.itemID, day: item.day).userInfo
+        content.threadIdentifier = "\(item.route.rawValue).\(accountID)"
+        content.userInfo = NotificationTarget(route: item.route, itemID: item.itemID, day: item.day, accountID: accountID).userInfo
         content.interruptionLevel = .active
 
-        let request = UNNotificationRequest(identifier: item.identifier, content: content, trigger: nil)
+        // Item IDs are only unique within a school.
+        let request = UNNotificationRequest(identifier: "\(item.identifier).\(accountID)", content: content, trigger: nil)
         try? await UNUserNotificationCenter.current().add(request)
     }
 
@@ -772,11 +942,11 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
             if let target = NotificationTarget(userInfo: content.userInfo, threadIdentifier: content.threadIdentifier) {
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
-                        NotificationService.shared.pendingTarget = target
+                        NotificationService.shared.open(target)
                     }
                 } else {
                     Task { @MainActor in
-                        NotificationService.shared.pendingTarget = target
+                        NotificationService.shared.open(target)
                     }
                 }
             }
@@ -784,19 +954,29 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         completionHandler()
     }
 
+    /// Hands the tapped notification to the UI. One about an account that's gone opens in the open account.
+    private func open(_ target: NotificationTarget) {
+        var target = target
+        if let id = target.accountID, AccountStore.account(id: id) == nil {
+            target.accountID = nil
+        }
+        pendingTarget = target
+    }
+
     // MARK: - Snapshot Persistence & Formatting Helpers
 
-    private func loadSnapshot() -> NotificationSnapshot {
-        guard let data = UserDefaults.standard.data(forKey: Self.snapshotStorageKey),
+    private func loadSnapshot(for accountID: String) -> NotificationSnapshot {
+        let key = AccountDefaults.scoped(Self.snapshotStorageKey, account: accountID)
+        guard let data = UserDefaults.standard.data(forKey: key),
               let decoded = try? JSONDecoder().decode(NotificationSnapshot.self, from: data) else {
             return NotificationSnapshot()
         }
         return decoded
     }
 
-    private func saveSnapshot(_ snapshot: NotificationSnapshot) {
+    private func saveSnapshot(_ snapshot: NotificationSnapshot, for accountID: String) {
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
-        UserDefaults.standard.set(data, forKey: Self.snapshotStorageKey)
+        UserDefaults.standard.set(data, forKey: AccountDefaults.scoped(Self.snapshotStorageKey, account: accountID))
     }
 
     private static func previewText(fromHTML html: String?) -> String {

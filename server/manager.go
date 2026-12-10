@@ -16,6 +16,10 @@ import (
 type Device struct {
 	Token   string `json:"token"`
 	Sandbox bool   `json:"sandbox"` // true for builds run from Xcode
+	// Label names the account in this device's notifications, for phones with several accounts.
+	Label string `json:"label,omitempty"`
+	// AccountID is the app's ID for the account, sent back with each push so a tap opens it.
+	AccountID string `json:"account_id,omitempty"`
 }
 
 // Registration is one Bakaláři account and the phones that should be notified about it.
