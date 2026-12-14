@@ -384,8 +384,14 @@ struct AccountEditForm: View {
                 Text("Zobrazí se místo jména v přepínači účtů.")
             }
 
-            Section("Barva") {
+            Section {
                 colorGrid(selected: account.color)
+            } header: {
+                Text("Barva")
+            } footer: {
+                if accounts.accounts.count > 1 {
+                    Text("Každý účet má svou barvu. Barvu jiného účtu nelze vybrat.")
+                }
             }
 
             if accounts.accounts.count > 1 {
@@ -453,16 +459,18 @@ struct AccountEditForm: View {
     }
 
     private func colorGrid(selected: AccountColor?) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 36), spacing: 12)], spacing: 12) {
-            colorSwatch(nil, fill: Account.appAccent, isSelected: selected == nil)
+        // Read through `accounts` so the grid follows a colour change on another account.
+        let taken = Set(accounts.accounts.filter { $0.id != accountID }.map(\.color))
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 36), spacing: 12)], spacing: 12) {
+            colorSwatch(nil, fill: Account.appAccent, isSelected: selected == nil, isTaken: taken.contains(nil))
             ForEach(AccountColor.allCases) { color in
-                colorSwatch(color, fill: color.color, isSelected: selected == color)
+                colorSwatch(color, fill: color.color, isSelected: selected == color, isTaken: taken.contains(color))
             }
         }
         .padding(.vertical, 6)
     }
 
-    private func colorSwatch(_ color: AccountColor?, fill: Color, isSelected: Bool) -> some View {
+    private func colorSwatch(_ color: AccountColor?, fill: Color, isSelected: Bool, isTaken: Bool) -> some View {
         Button {
             AccountStore.update(accountID) { $0.color = color }
         } label: {
@@ -480,7 +488,10 @@ struct AccountEditForm: View {
                 .overlay(Circle().strokeBorder(isSelected ? fill : .clear, lineWidth: 2))
         }
         .buttonStyle(.plain)
+        .disabled(isTaken && !isSelected)
+        .opacity(isTaken && !isSelected ? 0.25 : 1)
         .accessibilityLabel(color?.title ?? "Výchozí (modrá)")
+        .accessibilityHint(isTaken && !isSelected ? "Tuto barvu má jiný účet" : "")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 

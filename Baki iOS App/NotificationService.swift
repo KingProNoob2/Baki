@@ -1,5 +1,6 @@
 #if os(iOS)
 import BackgroundTasks
+import CryptoKit
 import Foundation
 import Observation
 import UIKit
@@ -388,12 +389,20 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     func recordMessages(_ messages: [KomensMessage], type: BakiClient.MessageType, accountID: String) {
         var snapshot = loadSnapshot(for: accountID)
         let ids = messages.map(\.id)
+        // Messages first seen here, on screen: another account that got the same ones stays quiet
+        // about them. (Not on the first load, when every message is new to the snapshot.)
+        func claimFirstSeen(_ seen: Set<String>?, route: NotificationRoute) {
+            guard let seen else { return }
+            _ = claimMessages(messages.filter { !seen.contains($0.id) }, route: route, accountID: accountID)
+        }
         switch type {
         case .received:
+            claimFirstSeen(snapshot.seenKomensIds, route: .komens)
             snapshot.seenKomensIds = (snapshot.seenKomensIds ?? []).union(ids)
             let unreadCount = messages.filter(\.isUnread).count
             Task { await setUnreadCount(unreadCount, for: accountID) }
         case .noticeboard:
+            claimFirstSeen(snapshot.seenNoticeboardIds, route: .noticeboard)
             snapshot.seenNoticeboardIds = (snapshot.seenNoticeboardIds ?? []).union(ids)
         default:
             return
@@ -670,10 +679,10 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
             pending += processMarks(marks, snapshot: &snapshot, notify: canDeliverAlerts)
         }
         if let komens {
-            pending += processKomens(komens, snapshot: &snapshot, notify: canDeliverAlerts)
+            pending += processKomens(komens, snapshot: &snapshot, notify: canDeliverAlerts, accountID: accountID)
         }
         if let noticeboard {
-            pending += processNoticeboard(noticeboard, snapshot: &snapshot, notify: canDeliverAlerts)
+            pending += processNoticeboard(noticeboard, snapshot: &snapshot, notify: canDeliverAlerts, accountID: accountID)
         }
         if !timetableWeeks.isEmpty {
             pending += processTimetable(timetableWeeks, snapshot: &snapshot, notify: canDeliverAlerts)
@@ -775,10 +784,11 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    private func processKomens(_ messages: [KomensMessage], snapshot: inout NotificationSnapshot, notify: Bool) -> [PendingNotification] {
-        let newMessages = Self.unseen(messages, id: \.id, seen: \.seenKomensIds, in: &snapshot)
+    private func processKomens(_ messages: [KomensMessage], snapshot: inout NotificationSnapshot, notify: Bool, accountID: String) -> [PendingNotification] {
+        let unreadMessages = Self.unseen(messages, id: \.id, seen: \.seenKomensIds, in: &snapshot)
             .filter { $0.read != true }
         guard notify else { return [] }
+        let newMessages = claimMessages(unreadMessages, route: .komens, accountID: accountID)
 
         return Self.individualOrBatch(newMessages) { message in
             let subject = message.title?.nonEmptyTrimmed
@@ -803,9 +813,10 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    private func processNoticeboard(_ messages: [KomensMessage], snapshot: inout NotificationSnapshot, notify: Bool) -> [PendingNotification] {
-        let newMessages = Self.unseen(messages, id: \.id, seen: \.seenNoticeboardIds, in: &snapshot)
+    private func processNoticeboard(_ messages: [KomensMessage], snapshot: inout NotificationSnapshot, notify: Bool, accountID: String) -> [PendingNotification] {
+        let unseenMessages = Self.unseen(messages, id: \.id, seen: \.seenNoticeboardIds, in: &snapshot)
         guard notify else { return [] }
+        let newMessages = claimMessages(unseenMessages, route: .noticeboard, accountID: accountID)
 
         return Self.individualOrBatch(newMessages) { message in
             let sender = message.senderName
@@ -895,6 +906,60 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
                 day: changedDays.first?.dayKey
             )
         }
+    }
+
+    // MARK: - One Alert per Message across Accounts
+
+    /// Which account first alerted about (or showed) a message, and when.
+    private struct MessageClaim: Codable {
+        let account: String
+        let at: Date
+    }
+
+    private static let messageClaimsKey = "notifications.messageClaims"
+    /// The other account's copy can turn up much later, when that account is checked rarely.
+    private static let messageClaimLifetime: TimeInterval = 14 * 24 * 3600
+
+    /// A teacher's message to a pupil and their parents arrives on each of their accounts, and a
+    /// noticeboard post on every account of the school. Returns the messages no other account on
+    /// this phone has alerted about yet, and remembers them as this account's.
+    private func claimMessages(_ messages: [KomensMessage], route: NotificationRoute, accountID: String) -> [KomensMessage] {
+        guard !messages.isEmpty, AccountStore.accounts.count > 1,
+              let school = AccountStore.account(id: accountID)?.schoolHost.lowercased() else { return messages }
+
+        let defaults = UserDefaults.standard
+        var claims = defaults.data(forKey: Self.messageClaimsKey)
+            .flatMap { try? JSONDecoder().decode([String: MessageClaim].self, from: $0) } ?? [:]
+        let now = Date()
+        let knownAccounts = Set(AccountStore.accounts.map(\.id))
+        let before = claims.count
+        claims = claims.filter { now.timeIntervalSince($0.value.at) < Self.messageClaimLifetime && knownAccounts.contains($0.value.account) }
+        var changed = claims.count != before
+
+        let mine = messages.filter { message in
+            guard let key = Self.fingerprint(of: message, route: route, school: school) else { return true }
+            if let claim = claims[key] { return claim.account == accountID }
+            claims[key] = MessageClaim(account: accountID, at: now)
+            changed = true
+            return true
+        }
+        if changed, let data = try? JSONEncoder().encode(claims) {
+            defaults.set(data, forKey: Self.messageClaimsKey)
+        }
+        return mine
+    }
+
+    /// The same for one message on any account of a school: its sender, time, subject and text.
+    /// (Not its ID, which need not match between two recipients.) Nil when there is too little to
+    /// tell two messages apart.
+    private static func fingerprint(of message: KomensMessage, route: NotificationRoute, school: String) -> String? {
+        let subject = message.title?.nonEmptyTrimmed ?? ""
+        let text = previewText(fromHTML: message.text)
+        let sent = message.sentDate?.nonEmptyTrimmed ?? ""
+        guard !sent.isEmpty || !text.isEmpty, !(subject.isEmpty && text.isEmpty) else { return nil }
+        let parts = [school, route.rawValue, message.senderName?.nonEmptyTrimmed ?? "", sent, subject, text]
+        let digest = SHA256.hash(data: Data(parts.joined(separator: "\u{1F}").utf8))
+        return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: - UNUserNotificationCenter Posting & Delegate

@@ -83,7 +83,7 @@ struct KomensScreen: View {
     private func messageRow(_ entry: Entry) -> some View {
         let message = entry.message
         return BakiRow(
-            message.senderName ?? (entry.isNotice ? "Nástěnka" : "Zpráva"),
+            message.senderPersonName ?? (entry.isNotice ? "Nástěnka" : "Zpráva"),
             subtitle: message.title?.nonBlank,
             detail: message.effectiveDateString.map { BakiDate.formatDisplayDate($0) },
             subtitleColor: .primary,
@@ -142,8 +142,8 @@ struct MessageDetailView: View {
         let plainText = message.plainText
         let markdownText = breakSentences(cleanHTML(message.text ?? "", preserveLinks: true))
 
-        // Two pages, one under the other: who and when, then the message. The first is a fixed
-        // page, so the Digital Crown goes straight on to the second.
+        // Two pages, one under the other: who and when over the start of the message, then the
+        // message. The first is a fixed page, so the Digital Crown goes straight on to the second.
         TabView {
             VStack(alignment: .leading, spacing: 6) {
                 if let title = message.title?.nonBlank {
@@ -156,11 +156,12 @@ struct MessageDetailView: View {
                         .padding(.bottom, 4)
                 }
 
-                if let sender = message.senderName?.nonBlank {
+                if let sender = message.senderPersonName?.nonBlank {
                     Label(sender, systemImage: "person")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if let dateStr = message.effectiveDateString {
@@ -175,10 +176,27 @@ struct MessageDetailView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .italic()
+                } else {
+                    // The start of the message fills whatever height is left and fades out
+                    // towards the page that holds all of it.
+                    Divider()
+                        .padding(.top, 4)
+
+                    Text(plainText.replacingOccurrences(of: #"\s*\n\s*"#, with: "\n", options: .regularExpression))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .mask(LinearGradient(
+                            stops: [.init(color: .black, location: 0.45), .init(color: .clear, location: 1)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ))
+                        .accessibilityHidden(true)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .padding(.horizontal, 4)
+            .ignoresSafeArea(edges: .bottom)
 
             if !plainText.isEmpty {
                 ScrollView {

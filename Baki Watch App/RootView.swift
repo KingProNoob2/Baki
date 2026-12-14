@@ -5,6 +5,8 @@ import SwiftUI
 struct RootView: View {
     enum Route: Hashable {
         case starting
+        /// First launch: asking the iPhone app for its accounts before falling back to typing.
+        case importing
         /// Refreshing the account's login before showing it.
         case opening(accountID: String)
         case picker
@@ -22,7 +24,17 @@ struct RootView: View {
             switch route {
             case .starting:
                 HomeSkeleton()
-                    .task { start() }
+                    .task { start(isLaunch: true) }
+
+            case .importing:
+                VStack(spacing: 8) {
+                    ProgressView()
+                    Text("Načítám účty z iPhonu…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .task { await importFromPhone() }
 
             case .opening(let id):
                 HomeSkeleton()
@@ -58,6 +70,9 @@ struct RootView: View {
             rememberCurrentAccount()
             route = .signIn(accountID: nil)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .bakiAccountsImported)) { _ in
+            showImportedAccounts()
+        }
     }
 
     @ViewBuilder
@@ -78,13 +93,38 @@ struct RootView: View {
         }
     }
 
-    /// The last used account, else the only one, else the picker; sign-in when there is none.
-    private func start() {
+    /// The last used account, else the only one, else the picker. With no account at all, a launch
+    /// first asks the iPhone for its accounts; removing the last account goes straight to sign-in,
+    /// so the removed account doesn't come right back.
+    private func start(isLaunch: Bool = false) {
+        let accounts = AccountStore.accounts
+        if accounts.isEmpty {
+            route = isLaunch ? .importing : .signIn(accountID: nil)
+        } else if let id = AccountStore.activeAccountID {
+            route = .opening(accountID: id)
+        } else if accounts.count == 1 {
+            route = .opening(accountID: accounts[0].id)
+        } else {
+            route = .picker
+        }
+    }
+
+    /// First launch: takes the iPhone app's accounts (school, username and name) so only the
+    /// password is left to type. Typing everything is the fallback when the phone can't be asked
+    /// or has no account.
+    private func importFromPhone() async {
+        let items = (try? await PhoneLinkManager.shared.fetchPhoneAccounts()) ?? []
+        guard !Task.isCancelled, route == .importing else { return }
+        _ = AccountStore.importFromPhone(items)
+        showImportedAccounts()
+    }
+
+    /// After an import: the only account's sign-in, the list when there are several, and typing
+    /// everything when nothing came over.
+    private func showImportedAccounts() {
         let accounts = AccountStore.accounts
         if accounts.isEmpty {
             route = .signIn(accountID: nil)
-        } else if let id = AccountStore.activeAccountID {
-            route = .opening(accountID: id)
         } else if accounts.count == 1 {
             route = .opening(accountID: accounts[0].id)
         } else {
@@ -112,7 +152,13 @@ struct RootView: View {
         }
         previousAccountID = nil
         route = .main(accountID: id)
-        if AccountStore.account(id: id)?.displayName == nil {
+        // Colours, nicknames and kinds of login follow the iPhone; this never adds an account.
+        Task {
+            if let items = try? await PhoneLinkManager.shared.fetchPhoneAccounts() {
+                _ = AccountStore.importFromPhone(items, addsNew: false)
+            }
+        }
+        if let opened = AccountStore.account(id: id), opened.displayName == nil || opened.userType == nil {
             Task { await BakiClient.shared.refreshProfile() }
         }
     }

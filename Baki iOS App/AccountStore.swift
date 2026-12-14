@@ -12,6 +12,8 @@ struct Account: Codable, Identifiable, Hashable {
     /// The student's name from Bakaláři, once known.
     var displayName: String?
     var schoolName: String?
+    /// Who the login belongs to, as shown to the user ("Žák", "Rodič"), once known.
+    var userType: String?
     /// A label the user picked, shown instead of `displayName`.
     var nickname: String?
     /// Tints the app while this account is open. Nil keeps the app's own accent color.
@@ -36,6 +38,7 @@ struct Account: Codable, Identifiable, Hashable {
         username = try c.decode(String.self, forKey: .username)
         displayName = try c.decodeIfPresent(String.self, forKey: .displayName)
         schoolName = try c.decodeIfPresent(String.self, forKey: .schoolName)
+        userType = try c.decodeIfPresent(String.self, forKey: .userType)
         nickname = try c.decodeIfPresent(String.self, forKey: .nickname)
         color = try? c.decodeIfPresent(AccountColor.self, forKey: .color)
         needsSignIn = try c.decodeIfPresent(Bool.self, forKey: .needsSignIn) ?? false
@@ -161,8 +164,36 @@ enum AccountStore {
             write(accounts)
         }
         loaded = accounts
+        // Accounts from before each had its own colour.
+        if withDistinctColors(accounts) != accounts {
+            write(accounts)
+        }
         AccountDefaults.migrateGlobalSettingsIfNeeded(into: storedActiveID(in: accounts))
-        return accounts
+        return loaded ?? accounts
+    }
+
+    /// The order colours are handed out in. Nil is the default blue.
+    private static let colorOrder: [AccountColor?] = [
+        nil, .orange, .green, .pink, .purple, .teal, .yellow, .red, .indigo, .mint, .brown, .gray,
+    ]
+
+    /// The colours other accounts have, which `id` therefore can't take.
+    static func colorsTaken(byAccountsOtherThan id: String) -> Set<AccountColor?> {
+        Set(accounts.filter { $0.id != id }.map(\.color))
+    }
+
+    /// No two accounts with the same colour: the first account with a colour keeps it, and every
+    /// later one gets the next colour nobody has. With more accounts than colours, the rest repeat.
+    private static func withDistinctColors(_ list: [Account]) -> [Account] {
+        var result = list
+        var taken = Set(list.map(\.color))
+        var owned = Set<AccountColor?>()
+        for index in result.indices where !owned.insert(result[index].color).inserted {
+            guard let free = colorOrder.first(where: { !taken.contains($0) }) else { continue }
+            result[index].color = free
+            taken.insert(free)
+        }
+        return result
     }
 
     private static func storedActiveID(in list: [Account]) -> String? {
@@ -223,6 +254,7 @@ enum AccountStore {
             updated.nickname = account.nickname ?? old.nickname
             updated.displayName = account.displayName ?? old.displayName
             updated.schoolName = account.schoolName ?? old.schoolName
+            updated.userType = account.userType ?? old.userType
             updated.color = account.color ?? old.color
             updated.addedAt = old.addedAt
             list[index] = updated
@@ -268,11 +300,16 @@ enum AccountStore {
     }
 
     private static func write(_ list: [Account]) {
+        let list = withDistinctColors(list)
         loaded = list
         if let data = try? JSONEncoder().encode(list) {
             defaults.set(data, forKey: accountsKey)
         }
         AccountList.instance?.sync()
+        #if os(iOS)
+        // The watch shows the same names and colours.
+        PhoneLinkManager.shared.pushAccountsToWatch()
+        #endif
     }
 }
 

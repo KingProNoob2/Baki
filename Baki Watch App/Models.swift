@@ -424,6 +424,16 @@ struct KomensMessage: Decodable, Identifiable {
         return name
     }
 
+    /// The sender without the role the school appends in brackets: "Mgr. Jan Novák(ředitelství)"
+    /// is shown as "Mgr. Jan Novák".
+    var senderPersonName: String? {
+        guard let senderName else { return nil }
+        let name = senderName
+            .replacingOccurrences(of: #"\s*\([^)]*\)"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        return name.isEmpty ? senderName : name
+    }
+
     var isUnread: Bool {
         read == false
     }

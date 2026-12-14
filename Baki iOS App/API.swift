@@ -1196,6 +1196,7 @@ final class BakiClient {
         AccountStore.update(accountID) { account in
             if let name = user.displayName.nonEmptyTrimmed { account.displayName = name }
             if let school = user.schoolName { account.schoolName = school }
+            if let type = user.displayUserType { account.userType = type }
         }
     }
 
@@ -1663,7 +1664,7 @@ extension View {
 }
 
 #if os(iOS)
-/// Receives "open this link" requests from the watch app.
+/// Receives the watch app's requests: "open this link", and "which accounts do you have".
 @MainActor
 final class PhoneLinkManager: NSObject, WCSessionDelegate {
     static let shared = PhoneLinkManager()
@@ -1677,7 +1678,19 @@ final class PhoneLinkManager: NSObject, WCSessionDelegate {
         }
     }
 
-    nonisolated func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {}
+    nonisolated func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+        guard error == nil, activationState == .activated else { return }
+        Task { @MainActor in
+            self.pushAccountsToWatch()
+        }
+    }
+
+    /// Hands the watch the current accounts (names, kinds, colours). The system delivers the latest
+    /// state whenever the watch app next runs, so nothing has to be open or in reach right now.
+    func pushAccountsToWatch() {
+        guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
+        try? WCSession.default.updateApplicationContext(["accounts": Self.accountsForWatch()])
+    }
 
     nonisolated func sessionDidBecomeInactive(_ session: WCSession) {}
 
@@ -1691,6 +1704,35 @@ final class PhoneLinkManager: NSObject, WCSessionDelegate {
 
     nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
         handleIncomingPayload(userInfo)
+    }
+
+    nonisolated func session(
+        _ session: WCSession,
+        didReceiveMessage message: [String: Any],
+        replyHandler: @escaping ([String: Any]) -> Void
+    ) {
+        guard message["action"] as? String == "accounts" else {
+            handleIncomingPayload(message)
+            replyHandler([:])
+            return
+        }
+        Task { @MainActor in
+            replyHandler(["accounts": Self.accountsForWatch()])
+        }
+    }
+
+    /// Where each account signs in and as whom, so the watch only has to ask for the password.
+    /// Never a password or a token: a token works once, so the watch using it would sign the phone out.
+    private static func accountsForWatch() -> [[String: String]] {
+        AccountStore.accounts.map { account in
+            var item = ["baseURL": account.baseURL, "username": account.username]
+            item["displayName"] = account.displayName?.nonEmptyTrimmed
+            item["nickname"] = account.nickname?.nonEmptyTrimmed
+            item["userType"] = account.userType?.nonEmptyTrimmed
+            // Always sent, by name; the default is blue.
+            item["color"] = account.color?.rawValue ?? "blue"
+            return item
+        }
     }
 
     nonisolated private func handleIncomingPayload(_ payload: [String: Any]) {

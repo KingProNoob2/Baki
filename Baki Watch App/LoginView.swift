@@ -58,6 +58,15 @@ struct SchoolSelectScreen: View {
                 }
                 .tint(BakiPalette.blue)
                 .disabled(effectiveURL.isEmpty)
+
+                // The other way in: the iPhone app's accounts, with only the password left to
+                // type. First launch tries this by itself; here it can be tried again.
+                PhoneImportRows { added in
+                    if added > 0 {
+                        NotificationCenter.default.post(name: .bakiAccountsImported, object: nil)
+                    }
+                }
+                .padding(.top, 6)
             }
             .padding(.horizontal)
         }
@@ -93,10 +102,18 @@ struct LoginView: View {
             VStack(spacing: 8) {
                 if let expiredAccount {
                     VStack(spacing: 2) {
-                        Text(expiredAccount.title)
-                            .font(.headline)
+                        HStack(spacing: 6) {
+                            AccountDot(account: expiredAccount)
+                            Text(expiredAccount.title)
+                                .font(.headline)
+                                .lineLimit(1)
+                        }
+                        Text(expiredAccount.detail)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
-                        Text("Přihlášení vypršelo. Zadejte heslo znovu.")
+                            .truncationMode(.middle)
+                        Text("Pro přihlášení zadejte heslo.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }

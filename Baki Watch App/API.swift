@@ -10,6 +10,10 @@ extension Notification.Name {
     static let bakiOpenAccount = Notification.Name("bakiOpenAccount")
     /// Asks `RootView` for the sign-in screen, to add an account.
     static let bakiAddAccount = Notification.Name("bakiAddAccount")
+    /// Tells `RootView` that accounts came over from the iPhone, so it leaves sign-in for them.
+    static let bakiAccountsImported = Notification.Name("bakiAccountsImported")
+    /// Names or colours of accounts changed, after the iPhone sent its own.
+    static let bakiAccountsChanged = Notification.Name("bakiAccountsChanged")
 }
 
 /// The open account's login (see `AccountStore` and `AccountCredentials`), plus raw storage helpers.
@@ -309,10 +313,13 @@ final class BakiClient {
         guard let id = AccountStore.activeAccountID,
               let data = try? await performAuthorizedRequest(path: "/api/3/user", method: "GET"),
               AccountStore.activeAccountID == id,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let name = (json["FullName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !name.isEmpty else { return }
-        AccountStore.update(id) { $0.displayName = name }
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        let name = (json["FullName"] as? String)?.nonBlank
+        let type = Account.userTypeLabel((json["UserTypeText"] as? String)?.nonBlank ?? json["UserType"] as? String)
+        AccountStore.update(id) { account in
+            account.displayName = name ?? account.displayName
+            account.userType = type ?? account.userType
+        }
     }
 
     private func storeTokenExpiry(from json: [String: Any]) {
@@ -720,6 +727,9 @@ final class PhoneLinkManager: NSObject, WCSessionDelegate {
 
     private var currentActivity: NSUserActivity?
     private var pendingPayload: [String: String]?
+    /// The request for the phone's accounts that is waiting for its answer, and which one it is.
+    private var accountsContinuation: CheckedContinuation<[[String: String]], Error>?
+    private var accountsRequest = 0
 
     override init() {
         super.init()
@@ -783,10 +793,91 @@ final class PhoneLinkManager: NSObject, WCSessionDelegate {
         currentActivity = nil
     }
 
+    enum AccountsError: LocalizedError {
+        /// The watch has no Baki on the iPhone to talk to.
+        case notLinked
+        case unreachable
+
+        var errorDescription: String? {
+            switch self {
+            case .notLinked: return "Hodinky nevidí Baki na iPhonu"
+            case .unreachable: return "iPhone není v dosahu"
+            }
+        }
+    }
+
+    /// The iPhone app's accounts: where each signs in and as whom, never a password or a token.
+    func fetchPhoneAccounts() async throws -> [[String: String]] {
+        guard WCSession.isSupported() else { throw AccountsError.notLinked }
+        let session = WCSession.default
+        if session.activationState != .activated {
+            session.activate()
+        }
+        // Activation, and the phone showing up as reachable after it, both take a moment.
+        for _ in 0..<30 where session.activationState != .activated || !session.isReachable {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard session.activationState == .activated else { throw AccountsError.unreachable }
+
+        // An earlier request still waiting gives way to this one.
+        finishAccountsRequest(accountsRequest, with: .failure(AccountsError.unreachable))
+        accountsRequest += 1
+        let request = accountsRequest
+
+        return try await withCheckedThrowingContinuation { continuation in
+            accountsContinuation = continuation
+            session.sendMessage(["action": "accounts"], replyHandler: { reply in
+                let accounts = reply["accounts"] as? [[String: String]] ?? []
+                Task { @MainActor in
+                    self.finishAccountsRequest(request, with: .success(accounts))
+                }
+            }, errorHandler: { error in
+                // The system's own verdict is the one to report, not a guess made beforehand.
+                let failure: Error
+                switch (error as? WCError)?.code {
+                case .companionAppNotInstalled, .watchAppNotInstalled: failure = AccountsError.notLinked
+                case .notReachable, .deviceNotPaired: failure = AccountsError.unreachable
+                default: failure = error
+                }
+                Task { @MainActor in
+                    self.finishAccountsRequest(request, with: .failure(failure))
+                }
+            })
+            // The system can take minutes to give up on a phone that never answers.
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(8))
+                self.finishAccountsRequest(request, with: .failure(AccountsError.unreachable))
+            }
+        }
+    }
+
+    /// Answers the waiting request once: with the phone's reply, its error, or the time limit.
+    private func finishAccountsRequest(_ request: Int, with result: Result<[[String: String]], Error>) {
+        guard request == accountsRequest, let continuation = accountsContinuation else { return }
+        accountsContinuation = nil
+        continuation.resume(with: result)
+    }
+
     nonisolated func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
         guard error == nil, activationState == .activated else { return }
+        // What the iPhone sent while this app wasn't running.
+        let accounts = session.receivedApplicationContext["accounts"] as? [[String: String]]
         Task { @MainActor [weak self] in
             self?.flushPendingPayload()
+            if let accounts { Self.takeAccounts(accounts) }
         }
+    }
+
+    /// The iPhone's accounts, sent whenever they change there.
+    nonisolated func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
+        guard let accounts = applicationContext["accounts"] as? [[String: String]] else { return }
+        Task { @MainActor in
+            Self.takeAccounts(accounts)
+        }
+    }
+
+    /// Names, kinds of login and colours follow the iPhone. Never adds an account by itself.
+    private static func takeAccounts(_ items: [[String: String]]) {
+        _ = AccountStore.importFromPhone(items, addsNew: false)
     }
 }

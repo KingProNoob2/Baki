@@ -5,8 +5,10 @@ import SwiftUI
 struct HomeScreen: View {
     @Environment(\.scenePhase) private var scenePhase
 
-    /// "Baki", or the open account's name once there are several accounts.
+    /// "Baki", or the nickname of the open account.
     private let title: String = HomeScreen.accountTitle
+    /// The open account's colour, on the accounts button: which account this is, at a glance.
+    @State private var accountTint: Color = AccountStore.activeAccount?.tint ?? BakiPalette.blue
 
     @State private var subjects: [SubjectMarks]
     @State private var timetable: TimetableResponse?
@@ -48,9 +50,10 @@ struct HomeScreen: View {
         _todayNote = State(initialValue: Self.todayNote(in: cachedTimetable))
     }
 
+    /// A full name doesn't fit beside the clock, and two logins of one person share it anyway; the
+    /// account's colour says which one is open. A nickname is short and picked by the user.
     static var accountTitle: String {
-        guard AccountStore.accounts.count > 1, let account = AccountStore.activeAccount else { return "Baki" }
-        return account.title
+        AccountStore.activeAccount?.nickname?.nonBlank ?? "Baki"
     }
 
     /// Homework still to hand in, nearest deadline first.
@@ -116,10 +119,14 @@ struct HomeScreen: View {
         }
         .screenTitle(title)
         .navigationBarTitleDisplayMode(.large)
+        .onReceive(NotificationCenter.default.publisher(for: .bakiAccountsChanged)) { _ in
+            accountTint = AccountStore.activeAccount?.tint ?? BakiPalette.blue
+        }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 NavigationLink(value: WatchScreen.accounts) {
-                    Image(systemName: "person.crop.circle")
+                    Image(systemName: "person.crop.circle.fill")
+                        .foregroundStyle(accountTint)
                 }
                 .accessibilityLabel("Účty")
             }

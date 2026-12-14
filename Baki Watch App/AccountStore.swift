@@ -12,6 +12,11 @@ struct Account: Codable, Identifiable, Hashable {
     /// The student's name from Bakaláři.
     var displayName: String?
     var nickname: String?
+    /// Who the login belongs to, as shown to the user ("Žák", "Rodič"), once known.
+    var userType: String?
+    /// The colour picked for this account on the iPhone, by its name there ("orange"). Nil until
+    /// the iPhone said one; see `Account.tint`.
+    var color: String?
     /// The school rejected the saved login; the password has to be entered again.
     var needsSignIn: Bool
     var addedAt: Date
@@ -31,6 +36,8 @@ struct Account: Codable, Identifiable, Hashable {
         username = try c.decodeIfPresent(String.self, forKey: .username) ?? ""
         displayName = try c.decodeIfPresent(String.self, forKey: .displayName)
         nickname = try c.decodeIfPresent(String.self, forKey: .nickname)
+        userType = try c.decodeIfPresent(String.self, forKey: .userType)
+        color = try c.decodeIfPresent(String.self, forKey: .color)
         needsSignIn = try c.decodeIfPresent(Bool.self, forKey: .needsSignIn) ?? false
         addedAt = try c.decodeIfPresent(Date.self, forKey: .addedAt) ?? Date()
     }
@@ -51,6 +58,25 @@ struct Account: Codable, Identifiable, Hashable {
             }
         }
         return schoolHost
+    }
+
+    /// What tells apart two logins with the same name, such as a pupil's and their parent's: the
+    /// kind of login and the username. The school's address when neither is known.
+    var detail: String {
+        let parts = [userType?.nonBlank, username.nonBlank].compactMap { $0 }.filter { $0 != title }
+        return parts.isEmpty ? schoolHost : parts.joined(separator: " · ")
+    }
+
+    /// Bakaláři's name for a kind of login, in Czech.
+    static func userTypeLabel(_ raw: String?) -> String? {
+        guard let raw = raw?.nonBlank else { return nil }
+        switch raw.lowercased() {
+        case "student": return "Žák"
+        case "parent", "parents": return "Rodič"
+        case "teacher": return "Učitel"
+        case "admin": return "Správce"
+        default: return raw
+        }
     }
 }
 
@@ -111,6 +137,8 @@ enum AccountStore {
             var updated = account
             updated.nickname = list[index].nickname
             updated.displayName = account.displayName ?? list[index].displayName
+            updated.userType = account.userType ?? list[index].userType
+            updated.color = account.color ?? list[index].color
             updated.addedAt = list[index].addedAt
             list[index] = updated
         } else {
@@ -127,6 +155,42 @@ enum AccountStore {
         if list[index] != before {
             write(list)
         }
+    }
+
+    /// Adds the phone's accounts the watch doesn't have yet and returns how many. They arrive
+    /// without a login, so each asks for its password when opened. Accounts already here only take
+    /// the phone's nickname and name.
+    static func importFromPhone(_ items: [[String: String]], addsNew: Bool = true) -> Int {
+        var added = 0
+        for item in items {
+            guard let baseURL = item["baseURL"]?.nonBlank, let username = item["username"]?.nonBlank else { continue }
+            let id = Account.makeID(baseURL: baseURL, username: username)
+            let displayName = item["displayName"]?.nonBlank
+            let nickname = item["nickname"]?.nonBlank
+            let userType = item["userType"]?.nonBlank
+
+            if account(id: id) != nil {
+                update(id) { account in
+                    account.nickname = nickname ?? account.nickname
+                    account.displayName = displayName ?? account.displayName
+                    account.userType = userType ?? account.userType
+                    if let color = item["color"] { account.color = color.nonBlank }
+                }
+                continue
+            }
+            guard addsNew else { continue }
+
+            var account = Account(id: id, baseURL: baseURL, username: username)
+            account.displayName = displayName
+            account.nickname = nickname
+            account.userType = userType
+            account.color = item["color"]?.nonBlank
+            account.needsSignIn = true
+            save(account)
+            added += 1
+        }
+        NotificationCenter.default.post(name: .bakiAccountsChanged, object: nil)
+        return added
     }
 
     static func remove(id: String) {

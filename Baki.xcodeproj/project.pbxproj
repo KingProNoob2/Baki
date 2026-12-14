@@ -12,6 +12,7 @@
 		0314778E306D37A40001749C /* BakiTimetableWidgetExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 0314777A306D37A30001749C /* BakiTimetableWidgetExtension.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		03442F5C30548FD40000D5B7 /* KeychainSwift in Frameworks */ = {isa = PBXBuildFile; productRef = 03442F5B30548FD40000D5B7 /* KeychainSwift */; };
 		03811AE4308DFFBC00DF125A /* KeychainSwift in Frameworks */ = {isa = PBXBuildFile; productRef = 03811AE3308DFFBC00DF125A /* KeychainSwift */; };
+		03B0C0DE30A0000100000001 /* Baki watchOS.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = 038B11D930515E030015247E /* Baki watchOS.app */; platformFilters = (ios, ); settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -21,6 +22,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = 03147779306D37A30001749C;
 			remoteInfo = BakiTimetableWidgetExtension;
+		};
+		03B0C0DE30A0000100000003 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 038B11CD30515E030015247E /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 038B11D830515E030015247E;
+			remoteInfo = "Baki watchOS";
 		};
 /* End PBXContainerItemProxy section */
 
@@ -33,6 +41,15 @@
 				0314778E306D37A40001749C /* BakiTimetableWidgetExtension.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
+		};
+		03B0C0DE30A0000100000002 /* Embed Watch Content */ = {
+			isa = PBXCopyFilesBuildPhase;
+			dstPath = "$(CONTENTS_FOLDER_PATH)/Watch";
+			dstSubfolderSpec = 16;
+			files = (
+				03B0C0DE30A0000100000001 /* Baki watchOS.app in Embed Watch Content */,
+			);
+			name = "Embed Watch Content";
 		};
 /* End PBXCopyFilesBuildPhase section */
 
@@ -162,8 +179,12 @@
 				031224B0308DFDA100CCFE4C /* Sources */,
 				031224B1308DFDA100CCFE4C /* Frameworks */,
 				031224B2308DFDA100CCFE4C /* Resources */,
+				03B0C0DE30A0000100000002 /* Embed Watch Content */,
 			);
 			buildRules = (
+			);
+			dependencies = (
+				03B0C0DE30A0000100000004 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				031224AF308DFD4200CCFE4C /* Baki iOS App */,
@@ -308,6 +329,14 @@
 			target = 03147779306D37A30001749C /* BakiTimetableWidgetExtension */;
 			targetProxy = 0314778C306D37A40001749C /* PBXContainerItemProxy */;
 		};
+		03B0C0DE30A0000100000004 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			platformFilters = (
+				ios,
+			);
+			target = 038B11D830515E030015247E /* Baki watchOS */;
+			targetProxy = 03B0C0DE30A0000100000003 /* PBXContainerItemProxy */;
+		};
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
@@ -428,7 +457,7 @@
 					"@executable_path/../../../../Frameworks",
 				);
 				MARKETING_VERSION = 1.1;
-				PRODUCT_BUNDLE_IDENTIFIER = com.kpn2.baki.Baki.watchkitapp.BakiTimetableWidget;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kpn2.Baki.watchkitapp.BakiTimetableWidget;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
 				SDKROOT = watchos;
@@ -465,7 +494,7 @@
 					"@executable_path/../../../../Frameworks",
 				);
 				MARKETING_VERSION = 1.1;
-				PRODUCT_BUNDLE_IDENTIFIER = com.kpn2.baki.Baki.watchkitapp.BakiTimetableWidget;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kpn2.Baki.watchkitapp.BakiTimetableWidget;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
 				SDKROOT = watchos;
@@ -615,13 +644,14 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = Baki;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown";
-				INFOPLIST_KEY_WKWatchOnly = YES;
+				INFOPLIST_KEY_WKCompanionAppBundleIdentifier = com.kpn2.Baki;
+				INFOPLIST_KEY_WKRunsIndependentlyOfCompanionApp = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.1;
-				PRODUCT_BUNDLE_IDENTIFIER = com.kpn2.baki.Baki.watchkitapp;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kpn2.Baki.watchkitapp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
 				SDKROOT = watchos;
@@ -651,13 +681,14 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = Baki;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown";
-				INFOPLIST_KEY_WKWatchOnly = YES;
+				INFOPLIST_KEY_WKCompanionAppBundleIdentifier = com.kpn2.Baki;
+				INFOPLIST_KEY_WKRunsIndependentlyOfCompanionApp = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.1;
-				PRODUCT_BUNDLE_IDENTIFIER = com.kpn2.baki.Baki.watchkitapp;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kpn2.Baki.watchkitapp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
 				SDKROOT = watchos;
