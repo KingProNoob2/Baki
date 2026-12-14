@@ -23,6 +23,7 @@ Neoficiální aplikace pro Bakaláře na iPhone, iPad, Mac a Apple Watch.
 - **Přehled** – aktuální či nejbližší hodina a u známek, zpráv a úkolů to nejnovější s počtem nových.
 - **Rozvrh, známky, Komens, nástěnka a úkoly.**
 - **Komplikace** – aktuální nebo následující hodina na ciferníku s živým odpočtem.
+- **Účty z iPhonu** – školu, uživatele, jména i barvy účtů si hodinky načtou z aplikace v iPhonu; na hodinkách stačí zadat heslo.
 
 ## Login
 
