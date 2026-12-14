@@ -63,25 +63,10 @@ final class HomeworkStore {
     }
 }
 
+/// Two pages, one under the other: homework still to hand in (overdue first, then by deadline),
+/// then what is finished.
 struct HomeworkScreen: View {
-    private enum Mode: String {
-        case current = "Aktuální"
-        case all = "Vše"
-
-        var systemImage: String {
-            switch self {
-            case .current: return "checklist.unchecked"
-            case .all: return "checklist"
-            }
-        }
-    }
-
     @State private var store = HomeworkStore()
-    @AppStorage("savedMode_homework") private var storedMode: String = Mode.current.rawValue
-
-    private var mode: Mode {
-        Mode(rawValue: storedMode) ?? .current
-    }
 
     private var today: Date { Calendar.current.startOfDay(for: Date()) }
 
@@ -99,6 +84,7 @@ struct HomeworkScreen: View {
         pending.filter { ($0.dueDate ?? .distantFuture) >= today }
     }
 
+    /// Done or closed, newest deadline first.
     private var finished: [Homework] {
         store.homeworks
             .filter { $0.isDone || $0.isClosed }
@@ -108,75 +94,65 @@ struct HomeworkScreen: View {
     var body: some View {
         Group {
             if !store.hasLoaded && store.homeworks.isEmpty {
-                HomeworkSkeleton()
+                SkeletonList(rows: 3)
             } else if store.homeworks.isEmpty && store.loadFailed {
                 WatchErrorView(message: "Úkoly se nepodařilo načíst") {
                     Task { await store.load() }
                 }
-            } else if mode == .all && store.homeworks.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "checklist")
-                        .font(.title2)
-                        .foregroundStyle(.secondary)
-                        .padding(10)
-                    Text("Žádné úkoly")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if mode == .current && pending.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle")
-                        .font(.title2)
-                        .foregroundStyle(.green)
-                        .padding(10)
-                    Text("Vše hotovo")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if store.homeworks.isEmpty {
+                StateView(systemImage: WatchSection.homeworks.systemImage, message: "Žádné úkoly")
             } else {
-                List {
-                    if !overdue.isEmpty {
-                        Section("Po termínu") {
-                            ForEach(overdue) { homework in
-                                row(homework)
+                // Two pages, one under the other: the Digital Crown scrolls through what is
+                // still to do and on into what is finished.
+                TabView {
+                    List {
+                        if pending.isEmpty {
+                            Label("Vše hotovo", systemImage: "checkmark.circle.fill")
+                                .font(.headline)
+                                .foregroundStyle(BakiStatus.now)
+                                .frame(maxWidth: .infinity)
+                                .listRowBackground(Color.clear)
+                        }
+
+                        if !overdue.isEmpty {
+                            Section {
+                                ForEach(overdue) { homework in
+                                    HomeworkLink(store: store, homework: homework)
+                                }
+                            } header: {
+                                ListHeader("Po termínu")
+                            }
+                        }
+
+                        if !upcoming.isEmpty {
+                            Section {
+                                ForEach(upcoming) { homework in
+                                    HomeworkLink(store: store, homework: homework)
+                                }
+                            } header: {
+                                ListHeader("K odevzdání")
                             }
                         }
                     }
+                    .sectionScreen(.homeworks)
 
-                    if !upcoming.isEmpty {
-                        Section("K odevzdání") {
-                            ForEach(upcoming) { homework in
-                                row(homework)
+                    if !finished.isEmpty {
+                        List {
+                            Section {
+                                ForEach(finished) { homework in
+                                    HomeworkLink(store: store, homework: homework)
+                                }
+                            } header: {
+                                ListHeader("Hotové")
                             }
                         }
-                    }
-
-                    if mode == .all && !finished.isEmpty {
-                        Section("Hotové") {
-                            ForEach(finished) { homework in
-                                row(homework)
-                            }
-                        }
+                        .sectionScreen(.homeworks)
                     }
                 }
-                .padding(.top, 60)
+                .tabViewStyle(.verticalPage)
             }
         }
-        .bakiHeader("Úkoly")
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    withAnimation {
-                        storedMode = (mode == .current ? Mode.all : Mode.current).rawValue
-                    }
-                } label: {
-                    Image(systemName: mode == .current ? Mode.all.systemImage : Mode.current.systemImage)
-                }
-                .accessibilityLabel(mode == .current ? "Zobrazit všechny úkoly" : "Zobrazit aktuální úkoly")
-            }
-        }
+        .sectionScreen(.homeworks)
         .task {
             await store.load()
         }
@@ -184,8 +160,14 @@ struct HomeworkScreen: View {
             await store.load()
         }
     }
+}
 
-    private func row(_ homework: Homework) -> some View {
+/// A homework row that opens its detail; swiping it right ticks it off or back.
+private struct HomeworkLink: View {
+    let store: HomeworkStore
+    let homework: Homework
+
+    var body: some View {
         NavigationLink {
             HomeworkDetailView(store: store, homeworkID: homework.id)
         } label: {
@@ -198,7 +180,7 @@ struct HomeworkScreen: View {
                 } label: {
                     Image(systemName: homework.isDone ? "arrow.uturn.backward" : "checkmark")
                 }
-                .tint(homework.isDone ? .gray : .green)
+                .tint(homework.isDone ? .gray : BakiStatus.now)
                 .disabled(store.togglingIDs.contains(homework.id))
             }
         }
@@ -208,34 +190,31 @@ struct HomeworkScreen: View {
 private struct HomeworkRow: View {
     let homework: Homework
 
+    private var stateSymbol: String {
+        if homework.isDone { return "checkmark.circle.fill" }
+        return homework.isClosed ? "lock.circle" : "circle"
+    }
+
+    private var stateLabel: String {
+        if homework.isDone { return "Hotovo" }
+        return homework.isClosed ? "Uzavřeno" : "Nehotovo"
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 4) {
-                if homework.isDone {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.green)
-                } else if homework.isClosed {
-                    Image(systemName: "lock.fill")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Text(homework.subjectName)
-                    .font(.headline)
-                    .lineLimit(1)
-            }
+        let due = homework.dueDate.map { DueText.describe($0, isPending: !homework.isDone && !homework.isClosed) }
 
-            DueText(homework: homework)
-
-            let text = homework.contentText
-            if !text.isEmpty {
-                Text(text.replacingOccurrences(of: "\n", with: " "))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
+        BakiRow(
+            homework.subjectName,
+            subtitle: due?.text,
+            detail: homework.contentText.replacingOccurrences(of: "\n", with: " "),
+            subtitleColor: due?.color,
+            dimmed: homework.isDone || homework.isClosed,
+            leading: {
+                Image(systemName: stateSymbol)
+                    .foregroundStyle(homework.isDone ? BakiStatus.now : Color.secondary)
+                    .accessibilityLabel(stateLabel)
             }
-        }
-        .opacity(homework.isDone || homework.isClosed ? 0.6 : 1)
+        )
     }
 }
 
@@ -246,12 +225,12 @@ struct DueText: View {
         if let due = homework.dueDate {
             let info = Self.describe(due, isPending: !homework.isDone && !homework.isClosed)
             Text(info.text)
-                .font(.caption2)
-                .bold()
+                .font(.caption2.weight(.semibold))
                 .foregroundStyle(info.color)
         }
     }
 
+    /// The deadline in words, and its status colour: red once overdue, orange for today and tomorrow.
     static func describe(_ due: Date, isPending: Bool) -> (text: String, color: Color) {
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: Date())
@@ -260,13 +239,13 @@ struct DueText: View {
 
         guard isPending else { return ("Do \(date)", .secondary) }
         switch days {
-        case ..<0: return ("Po termínu · \(date)", .red)
-        case 0: return ("Dnes", .orange)
-        case 1: return ("Zítra", .orange)
+        case ..<0: return ("Po termínu · \(date)", BakiStatus.attention)
+        case 0: return ("Dnes", BakiStatus.changed)
+        case 1: return ("Zítra", BakiStatus.changed)
         case 2...6:
             let weekday = due.formatted(.dateTime.weekday(.wide).locale(Locale(identifier: "cs_CZ")))
-            return (weekday.prefix(1).uppercased() + weekday.dropFirst(), .purple)
-        default: return ("Do \(date)", .purple)
+            return (weekday.prefix(1).uppercased() + weekday.dropFirst(), .secondary)
+        default: return ("Do \(date)", .secondary)
         }
     }
 }
@@ -275,96 +254,69 @@ struct HomeworkDetailView: View {
     let store: HomeworkStore
     let homeworkID: String
 
+    private var tint: Color { WatchSection.homeworks.tint }
+
     var body: some View {
         if let homework = store.homework(id: homeworkID) {
             content(homework)
         } else {
-            Text("Úkol nenalezen")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+            StateView(systemImage: WatchSection.homeworks.systemImage, message: "Úkol nenalezen")
         }
     }
 
     private func content(_ homework: Homework) -> some View {
         let text = homework.contentText
 
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                Text(homework.subjectName)
-                    .font(.headline)
-                    .bold()
+        return DetailScroll {
+            Text(homework.subjectName)
+                .font(.headline)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                DueText(homework: homework)
+                Text(text.isEmpty ? "Bez textu" : text)
+                    .font(.body)
+                    .foregroundStyle(text.isEmpty ? .secondary : .primary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            .heroCard(tint: tint)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    DueText(homework: homework)
-                    Text(text.isEmpty ? "Bez textu" : text)
-                        .font(.body)
-                        .foregroundStyle(text.isEmpty ? .secondary : .primary)
-                        .fixedSize(horizontal: false, vertical: true)
+            if homework.isClosed {
+                Label("Uzavřeno", systemImage: "lock.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                Button {
+                    Task { await store.toggleDone(homework) }
+                } label: {
+                    Label(
+                        homework.isDone ? "Nehotovo" : "Hotovo",
+                        systemImage: homework.isDone ? "arrow.uturn.backward" : "checkmark"
+                    )
                 }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.purple.opacity(0.15))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .tint(homework.isDone ? .gray : BakiStatus.now)
+                .disabled(store.togglingIDs.contains(homework.id))
+            }
 
-                if homework.isClosed {
-                    Label("Uzavřeno", systemImage: "lock.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Button {
-                        Task { await store.toggleDone(homework) }
-                    } label: {
-                        Label(
-                            homework.isDone ? "Nehotovo" : "Hotovo",
-                            systemImage: homework.isDone ? "arrow.uturn.backward" : "checkmark"
-                        )
-                    }
-                    .tint(homework.isDone ? .gray : .green)
+            VStack(alignment: .leading, spacing: 8) {
+                if let start = homework.dateStart {
+                    InfoRow(icon: "calendar.badge.plus", title: "Zadáno", subtitle: BakiDate.formatCzechDate(start))
                 }
-
-                Divider()
-
-                VStack(alignment: .leading, spacing: 8) {
-                    if let start = homework.dateStart {
-                        InfoRow(icon: "calendar.badge.plus", iconColor: .orange, title: "Zadáno", subtitle: BakiDate.formatCzechDate(start))
-                    }
-                    if let end = homework.dateEnd {
-                        InfoRow(icon: "calendar.badge.clock", iconColor: .red, title: "Odevzdat do", subtitle: BakiDate.formatCzechDate(end))
-                    }
-                    if let teacher = homework.teacher?.name, !teacher.isEmpty {
-                        InfoRow(icon: "person.fill", iconColor: .green, title: "Vyučující", subtitle: teacher)
-                    }
-                    if let count = homework.attachments?.count, count > 0 {
-                        InfoRow(icon: "paperclip", iconColor: .blue, title: "Přílohy", subtitle: "\(count) – otevřete na iPhonu")
-                    }
+                if let end = homework.dateEnd {
+                    InfoRow(icon: "calendar.badge.clock", title: "Odevzdat do", subtitle: BakiDate.formatCzechDate(end))
                 }
-
-                if let notice = homework.notice?.nonBlank {
-                    DetailTextSection(icon: "info.circle.fill", title: "Poznámka", text: notice)
+                if let teacher = homework.teacher?.name, !teacher.isEmpty {
+                    InfoRow(icon: "person", title: "Vyučující", subtitle: teacher)
+                }
+                if let count = homework.attachments?.count, count > 0 {
+                    InfoRow(icon: "paperclip", title: "Přílohy", subtitle: "\(count) – otevřete na iPhonu")
                 }
             }
-            .padding(.horizontal, 4)
-            .padding(.bottom, 12)
-        }
-    }
-}
 
-struct HomeworkSkeleton: View {
-    var body: some View {
-        List {
-            ForEach(0..<3, id: \.self) { _ in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Matematika")
-                        .font(.headline)
-                    Text("Zítra")
-                        .font(.caption2)
-                    Text("Pracovní list str. 12")
-                        .font(.caption2)
-                }
+            if let notice = homework.notice?.nonBlank {
+                DetailTextSection(icon: "info.circle", title: "Poznámka", text: notice)
             }
         }
-        .padding(.top, 60)
-        .skeletonPulse()
+        .sectionBackground(.homeworks)
     }
 }

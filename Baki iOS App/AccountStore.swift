@@ -176,7 +176,7 @@ enum AccountStore {
     }
 
     static var activeAccount: Account? {
-        activeAccountID.flatMap(account(id:))
+        activeAccountID.flatMap { account(id: $0) }
     }
 
     static func account(id: String) -> Account? {

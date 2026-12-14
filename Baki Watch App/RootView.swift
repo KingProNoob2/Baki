@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Decides what the watch shows: the open account's overview, the account picker, or sign-in. The
+/// Decides what the watch shows: the open account's home, the account picker, or sign-in. The
 /// whole stack is rebuilt whenever another account opens.
 struct RootView: View {
     enum Route: Hashable {
@@ -21,11 +21,11 @@ struct RootView: View {
         NavigationStack {
             switch route {
             case .starting:
-                OverviewSkeleton()
+                HomeSkeleton()
                     .task { start() }
 
             case .opening(let id):
-                OverviewSkeleton()
+                HomeSkeleton()
                     .task { await open(id) }
 
             case .picker:
@@ -35,7 +35,7 @@ struct RootView: View {
                 signIn(for: id)
 
             case .main:
-                Overview()
+                HomeScreen()
                     .navigationDestination(for: WatchScreen.self) { $0.view }
             }
         }
@@ -147,96 +147,16 @@ struct RootView: View {
 /// its screen — which reads and decodes its cache — every time the linking view redraws; opening by
 /// value builds a screen only when it is actually pushed.
 enum WatchScreen: Hashable {
-    case menu, marks, timetable, komens, homework, accounts
+    case marks, timetable, komens, homework, accounts
 
     @ViewBuilder
     var view: some View {
         switch self {
-        case .menu: MainScreen()
         case .marks: MarksScreen()
         case .timetable: TimetableScreen()
         case .komens: KomensScreen()
         case .homework: HomeworkScreen()
         case .accounts: AccountsScreen()
         }
-    }
-}
-
-struct MainScreen: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var showingSignOutConfirmation = false
-
-    private let columns = [GridItem(.adaptive(minimum: 120))]
-
-    var body: some View {
-        ScrollView {
-            LazyVGrid(columns: columns, spacing: 5) {
-                NavigationLink("Známky", value: WatchScreen.marks)
-                    .tint(.blue)
-                NavigationLink("Rozvrh", value: WatchScreen.timetable)
-                    .tint(.orange)
-                NavigationLink("Komens", value: WatchScreen.komens)
-                    .tint(.red)
-                NavigationLink("Úkoly", value: WatchScreen.homework)
-                    .tint(.green)
-            }
-            .padding(.top, 60)
-
-            // Like the grid's links; the open account's name under the label.
-            NavigationLink(value: WatchScreen.accounts) {
-                VStack(spacing: 1) {
-                    Text("Účty")
-                    if let account = AccountStore.activeAccount {
-                        Text(account.title)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-                .frame(maxWidth: .infinity)
-            }
-            .tint(.purple)
-            .padding(.top, 5)
-
-            Button(role: .destructive) {
-                showingSignOutConfirmation = true
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "rectangle.portrait.and.arrow.right")
-                    Text("Odhlásit se")
-                }
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .padding(.top, 20)
-        }
-        .bakiHeader("Menu")
-        .confirmationDialog(
-            "Odhlásit se?",
-            isPresented: $showingSignOutConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("Odhlásit se", role: .destructive) {
-                signOut()
-            }
-            Button("Zrušit", role: .cancel) {}
-        } message: {
-            if AccountStore.accounts.count > 1 {
-                Text("Účet se z hodinek odebere. Ostatní účty zůstanou přihlášené.")
-            }
-        }
-    }
-
-    private func signOut() {
-        CredentialStorage.signOut()
-        dismiss()
-    }
-}
-
-#Preview {
-    NavigationStack {
-        MainScreen()
-            .navigationDestination(for: WatchScreen.self) { $0.view }
     }
 }

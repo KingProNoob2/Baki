@@ -20,13 +20,13 @@ Neoficiální aplikace pro Bakaláře na iPhone, iPad, Mac a Apple Watch.
 
 ### Apple Watch
 
-- **Přehled** – poslední známky, aktuální či nejbližší rozvrh a nejnovější zprávy.
+- **Přehled** – aktuální či nejbližší hodina a u známek, zpráv a úkolů to nejnovější s počtem nových.
 - **Rozvrh, známky, Komens, nástěnka a úkoly.**
 - **Komplikace** – aktuální nebo následující hodina na ciferníku s živým odpočtem.
 
 ## Login
 
-Adresa školy a přihlašovací údaje do Bakalářů. Přihlášení se pamatuje. Odhlásit se lze v nastavení na iPhonu a Macu nebo v menu na hodinkách.
+Adresa školy a přihlašovací údaje do Bakalářů. Přihlášení se pamatuje. Odhlásit se lze v nastavení na iPhonu a Macu nebo v Účtech na hodinkách.
 
 ## Požadavky
 

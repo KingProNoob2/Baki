@@ -101,7 +101,7 @@ struct SchoolPicker: View {
                     }
                 }
             }
-            .navigationTitle("Město")
+            .screenTitle("Město")
             .searchable(text: $query, prompt: "Hledat město")
             .navigationDestination(for: Municipality.self) { municipality in
                 SchoolList(municipality: municipality) { school in
@@ -176,7 +176,7 @@ private struct SchoolList: View {
                 }
             }
         }
-        .navigationTitle(municipality.name)
+        .screenTitle(municipality.name)
         .searchable(text: $query, prompt: "Hledat školu")
         .task { await load() }
     }

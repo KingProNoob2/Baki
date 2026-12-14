@@ -1,94 +1,72 @@
 import SwiftUI
 
+/// Two pages, one under the other: the newest marks, then every subject. A subject opens its own marks.
 struct MarksScreen: View {
-    private enum Mode: String {
-        case subjects = "Předměty"
-        case recent = "Nejnovější"
-
-        var systemImage: String {
-            switch self {
-            case .subjects: return "square.stack"
-            case .recent: return "clock"
-            }
-        }
-    }
+    private static let newestCount = 5
 
     @State private var subjects: [SubjectMarks]
     @State private var recentMarks: [SubjectMark]
     @State private var isLoading: Bool = false
     @State private var loaded: Bool
     @State private var loadFailed: Bool = false
-    @State private var expandedSubjects: Set<String> = []
-    @AppStorage("savedMode_marks") private var storedMode: String = Mode.subjects.rawValue
 
     init() {
         let cached = BakiClient.shared.cachedMarks()?.subjects.map(\.sortedNewestFirst)
         _subjects = State(initialValue: cached ?? [])
-        _recentMarks = State(initialValue: SubjectMark.recent(from: cached ?? []))
+        _recentMarks = State(initialValue: Self.newest(from: cached ?? []))
         _loaded = State(initialValue: cached != nil)
-    }
-
-    private var mode: Mode {
-        Mode(rawValue: storedMode) ?? .subjects
     }
 
     var body: some View {
         Group {
             if subjects.isEmpty && (!loaded || isLoading) {
-                MarksSkeleton()
+                SkeletonList()
             } else if subjects.isEmpty && loadFailed {
                 WatchErrorView(message: "Známky se nepodařilo načíst") {
                     Task { await loadMarks() }
                 }
             } else if subjects.isEmpty {
-                Text("Žádné známky")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                StateView(systemImage: WatchSection.marks.systemImage, message: "Žádné známky")
             } else {
-                List {
-                    switch mode {
-                    case .subjects:
-                        ForEach(subjects) { item in
-                            subjectRow(item)
-
-                            if expandedSubjects.contains(item.id) {
-                                markRows(for: item)
-                            }
-                        }
-                    case .recent:
-                        if recentMarks.isEmpty {
-                            Text("Žádné známky")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Section("Nejnovější") {
+                // The Digital Crown scrolls through the newest marks and on into the subjects.
+                TabView {
+                    if !recentMarks.isEmpty {
+                        List {
+                            Section {
                                 ForEach(recentMarks) { item in
                                     NavigationLink {
                                         MarkDetailView(item: item)
                                     } label: {
-                                        recentRow(item)
+                                        MarkRow(item: item, showsSubject: true)
                                     }
                                 }
+                            } header: {
+                                ListHeader("Nejnovější")
                             }
                         }
+                        .sectionScreen(.marks)
                     }
+
+                    List {
+                        Section {
+                            ForEach(subjects) { item in
+                                NavigationLink {
+                                    SubjectMarksScreen(item: item)
+                                } label: {
+                                    subjectRow(item)
+                                }
+                                .disabled(item.marks.isEmpty)
+                            }
+                        } header: {
+                            ListHeader("Předměty")
+                        }
+                    }
+                    .sectionScreen(.marks)
                 }
-                .padding(.top, 60)
+                .tabViewStyle(.verticalPage)
             }
         }
-        .bakiHeader("Známky")
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    withAnimation {
-                        storedMode = (mode == .subjects ? Mode.recent : Mode.subjects).rawValue
-                    }
-                } label: {
-                    Image(systemName: mode == .subjects ? Mode.recent.systemImage : Mode.subjects.systemImage)
-                }
-                .accessibilityLabel(mode == .subjects ? "Zobrazit nejnovější známky" : "Zobrazit podle předmětů")
-            }
-        }
+        .sectionScreen(.marks)
         .task {
             await loadMarks()
         }
@@ -98,161 +76,33 @@ struct MarksScreen: View {
     }
 
     private func subjectRow(_ item: SubjectMarks) -> some View {
-        let isExpanded = expandedSubjects.contains(item.id)
         let hasNewMarks = item.marks.contains { $0.isNew == true }
-        let average = item.averageText?.nonBlank
+        let count = item.marks.isEmpty ? "Bez známek" : Self.markCountText(item.marks.count)
 
-        return Button {
-            withAnimation(.easeInOut(duration: 0.25)) {
-                if isExpanded {
-                    expandedSubjects.remove(item.id)
-                } else {
-                    expandedSubjects.insert(item.id)
+        return BakiRow(
+            item.subject.displayName,
+            subtitle: count,
+            dimmed: item.marks.isEmpty,
+            trailing: {
+                if let average = item.averageText?.nonBlank {
+                    AverageBadge(average: average)
                 }
             }
-        } label: {
-            HStack(spacing: 6) {
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 4) {
-                        Text(item.subject.fullName)
-                            .font(.headline)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                        if hasNewMarks {
-                            Circle()
-                                .fill(Color.red)
-                                .frame(width: 6, height: 6)
-                                .accessibilityLabel("Nová známka")
-                        }
-                    }
-
-                    HStack {
-                        Text(item.marks.isEmpty ? "Bez známek" : Self.markCountText(item.marks.count))
-                        Spacer(minLength: 0)
-                        if let average {
-                            Text("Ø \(average)")
-                                .accessibilityLabel("Průměr \(average)")
-                        }
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                }
-
-                if !item.marks.isEmpty {
-                    Image(systemName: "chevron.down")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.gray)
-                    .opacity(isExpanded ? 0.4 : 0.22)
-                    .animation(.easeInOut(duration: 0.25), value: isExpanded)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        }
-        .disabled(item.marks.isEmpty)
-        .listRowInsets(EdgeInsets())
-        .listRowBackground(Color.clear)
-        .accessibilityHint(isExpanded ? "Skryje známky" : "Zobrazí známky")
+        )
+        .attention(hasNewMarks ? "Nová známka" : nil)
+        // A subject without an abbreviation shows its name, which may need a second line next to the badge.
+        .titleLines(2)
     }
 
-    @ViewBuilder
-    private func markRows(for item: SubjectMarks) -> some View {
-        ForEach(item.markItems) { markItem in
-            let mark = markItem.mark
-            NavigationLink {
-                MarkDetailView(item: markItem)
-            } label: {
-                markRow(mark)
-            }
-            .padding(.leading, 12)
-            .listRowBackground(
-                HStack(spacing: 4) {
-                    Capsule()
-                        .fill(mark.isNew == true ? Color.red : Color.gray)
-                        .frame(width: 3)
-                        .padding(.vertical, 6)
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.gray.opacity(0.1))
-                }
-                .padding(.leading, 6)
-            )
-        }
+    private static func newest(from subjects: [SubjectMarks]) -> [SubjectMark] {
+        Array(SubjectMark.recent(from: subjects).prefix(newestCount))
     }
 
-    private static func markCountText(_ count: Int) -> String {
+    static func markCountText(_ count: Int) -> String {
         switch count {
         case 1: return "1 známka"
         case 2...4: return "\(count) známky"
         default: return "\(count) známek"
-        }
-    }
-
-    @ViewBuilder
-    private func recentRow(_ item: SubjectMark) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Text(item.subject.fullName)
-                        .font(.headline)
-                        .lineLimit(1)
-                    if item.mark.isNew == true {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 6, height: 6)
-                            .accessibilityLabel("Nová známka")
-                    }
-                }
-
-                Text(item.mark.caption?.nonBlank ?? "Známka")
-                    .font(.caption)
-                    .lineLimit(1)
-
-                if let dateStr = item.mark.markDate {
-                    Text(BakiDate.formatCzechDate(dateStr))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-
-            Spacer(minLength: 4)
-
-            Text(item.mark.displayText)
-                .bold()
-                .font(.system(size: 25))
-                .foregroundStyle(item.mark.isNew == true ? .red : .primary)
-        }
-    }
-
-    @ViewBuilder
-    private func markRow(_ mark: Mark) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                if let caption = mark.caption?.nonBlank {
-                    Text(caption)
-                        .bold()
-                        .lineLimit(1)
-                }
-                if let theme = mark.theme?.nonBlank {
-                    Text(theme)
-                        .font(.caption2)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-            }
-            Spacer()
-            Text(mark.displayText)
-                .bold()
-                .font(.system(size: 25))
-                .foregroundStyle(mark.isNew == true ? .red : .primary)
         }
     }
 
@@ -265,7 +115,7 @@ struct MarksScreen: View {
         do {
             let response = try await BakiClient.shared.fetchMarks()
             subjects = response.subjects.map(\.sortedNewestFirst)
-            recentMarks = SubjectMark.recent(from: subjects)
+            recentMarks = Self.newest(from: subjects)
             loadFailed = false
         } catch {
             if subjects.isEmpty { loadFailed = true }
@@ -273,149 +123,197 @@ struct MarksScreen: View {
     }
 }
 
-struct MarksSkeleton: View {
+/// One mark in a list: what it was for, and the grade on the right, in red when the mark is new.
+/// In a list across subjects the subject leads instead.
+struct MarkRow: View {
+    let item: SubjectMark
+    var showsSubject = false
+
     var body: some View {
-        List {
-            ForEach(["Matematika", "Český jazyk", "Anglický jazyk", "Fyzika", "Chemie"], id: \.self) { subject in
-                HStack(spacing: 6) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(subject)
-                            .font(.headline)
-                        HStack {
-                            Text("5 známek")
-                            Spacer(minLength: 0)
-                            Text("Ø 1,50")
-                        }
-                        .font(.caption2)
-                    }
-                    Image(systemName: "chevron.down")
-                        .font(.footnote.weight(.semibold))
-                }
-                .listRowBackground(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.gray.opacity(0.2))
-                )
+        let mark = item.mark
+        let isNew = mark.isNew == true
+        let caption = mark.caption?.nonBlank ?? "Známka"
+        let date = mark.markDate.map { BakiDate.formatCzechDate($0) }
+        let weight = mark.weight.map { "Váha \($0)" }
+
+        BakiRow(
+            showsSubject ? item.subject.displayName : caption,
+            subtitle: showsSubject ? caption : [weight, date].compactMap { $0 }.joined(separator: " · "),
+            trailing: {
+                ValueText(text: mark.displayText, color: isNew ? BakiStatus.attention : .primary)
+                    .accessibilityLabel(isNew ? "\(mark.displayText), nová známka" : mark.displayText)
             }
-        }
-        .padding(.top, 60)
-        .skeletonPulse()
+        )
     }
 }
 
-struct MarkCardView: View {
-    let mark: Mark
+/// The colour of a grade or an average, as on the iPhone: green for the best through red for the worst.
+enum MarkColor {
+    static func forGrade(_ grade: Double) -> Color {
+        switch grade {
+        case ..<1.5: return BakiPalette.green
+        case ..<2.5: return BakiPalette.teal
+        case ..<3.5: return BakiPalette.yellow
+        case ..<4.5: return BakiPalette.orange
+        default: return BakiPalette.red
+        }
+    }
+
+    /// An average is a grade ("1,50") or, at some schools, a percentage ("87 %").
+    static func forAverage(_ text: String) -> Color {
+        guard let average = parseAverage(text) else { return .secondary }
+        guard text.contains("%") else { return forGrade(average) }
+        switch average {
+        case 85...: return BakiPalette.green
+        case 70..<85: return BakiPalette.teal
+        case 50..<70: return BakiPalette.yellow
+        case 35..<50: return BakiPalette.orange
+        default: return BakiPalette.red
+        }
+    }
+
+    private static func parseAverage(_ text: String) -> Double? {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: ".")
+        if let direct = Double(cleaned) {
+            return direct
+        }
+        if let match = cleaned.range(of: #"[0-9]+(\.[0-9]+)?"#, options: .regularExpression) {
+            return Double(cleaned[match])
+        }
+        return nil
+    }
+}
+
+/// "Ø 1,50" on a capsule tinted with the average's grade colour, as on the iPhone.
+struct AverageBadge: View {
+    let average: String
 
     var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                if let caption = mark.caption?.nonBlank {
-                    Text(caption)
-                        .font(.subheadline)
-                        .bold()
-                        .lineLimit(1)
-                        .foregroundStyle(.blue)
-                } else {
-                    Text("Známka")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+        let color = MarkColor.forAverage(average)
 
-                if mark.isNew == true {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 6, height: 6)
-                        Text("Nová známka")
-                            .font(.caption2)
-                            .bold()
-                            .foregroundStyle(.red)
-                            .lineLimit(1)
-                    }
-                }
+        Text("Ø \(average)")
+            .font(.footnote.weight(.semibold).monospacedDigit())
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.18), in: Capsule())
+            .accessibilityLabel("Průměr \(average)")
+    }
+}
 
-                if let calc = mark.distinctCalculatedText {
-                    Text("Vypočteno: \(calc)")
+/// Every mark of one subject, under its average.
+struct SubjectMarksScreen: View {
+    let item: SubjectMarks
+
+    var body: some View {
+        List {
+            HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.subject.fullName)
+                        .font(.headline)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(item.marks.isEmpty ? "Bez známek" : MarksScreen.markCountText(item.marks.count))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let average = item.averageText?.nonBlank {
+                    AverageBadge(average: average)
+                }
+            }
+            .accessibilityElement(children: .combine)
+
+            ForEach(item.markItems) { markItem in
+                NavigationLink {
+                    MarkDetailView(item: markItem)
+                } label: {
+                    MarkRow(item: markItem)
                 }
             }
 
-            Spacer(minLength: 4)
-
-            Text(mark.displayText)
-                .font(.system(size: 34, weight: .bold))
-                .foregroundStyle(.blue)
-                .padding(.trailing, 2)
+            if let note = item.subjectNote?.nonBlank {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .listRowBackground(Color.clear)
+            }
         }
-        .padding(8)
-        .background(Color.blue.opacity(0.15))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .screenTitle(item.subject.displayName)
+        .sectionBackground(.marks)
     }
 }
 
 struct MarkDetailView: View {
     let item: SubjectMark
 
+    private var tint: Color { WatchSection.marks.tint }
+
     var body: some View {
         let mark = item.mark
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                SubjectTitleHeader(title: item.subject.fullName, abbrev: item.subject.distinctAbbrev, tint: .blue)
+        let isNew = mark.isNew == true
 
-                MarkCardView(mark: mark)
+        DetailScroll {
+            SubjectTitleHeader(title: item.subject.fullName, abbrev: item.subject.distinctAbbrev, tint: tint)
 
-                Divider()
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(mark.caption?.nonBlank ?? "Známka")
+                        .font(.headline)
+                        .fixedSize(horizontal: false, vertical: true)
 
-                VStack(alignment: .leading, spacing: 8) {
-                    if let weight = mark.weight {
-                        InfoRow(
-                            icon: "scalemass.fill",
-                            iconColor: .purple,
-                            title: "Váha",
-                            subtitle: "\(weight)"
-                        )
+                    if isNew {
+                        HStack(spacing: 4) {
+                            AttentionDot(label: "Nová")
+                            Text("Nová známka")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(BakiStatus.attention)
+                        }
+                        .accessibilityElement(children: .combine)
                     }
 
-                    if let dateStr = mark.markDate {
-                        InfoRow(
-                            icon: "calendar",
-                            iconColor: .orange,
-                            title: "Datum",
-                            subtitle: BakiDate.formatCzechDate(dateStr)
-                        )
-                    }
-
-                    if let average = item.averageText?.nonBlank {
-                        InfoRow(
-                            icon: "chart.line.uptrend.xyaxis",
-                            iconColor: .green,
-                            title: "Průměr předmětu",
-                            subtitle: average
-                        )
-                    }
-
-                    if let rank = mark.classRankText?.nonBlank {
-                        InfoRow(
-                            icon: "person.3.fill",
-                            iconColor: .cyan,
-                            title: "Pořadí ve třídě",
-                            subtitle: rank
-                        )
+                    if let calculated = mark.distinctCalculatedText {
+                        Text("Vypočteno: \(calculated)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
-                if let theme = mark.theme?.nonBlank {
-                    DetailTextSection(icon: "text.book.closed.fill", title: "Téma", text: theme)
+                Spacer(minLength: 4)
+
+                ValueText(text: mark.displayText, style: .title, color: tint)
+            }
+            .heroCard(tint: tint)
+
+            VStack(alignment: .leading, spacing: 8) {
+                if let weight = mark.weight {
+                    InfoRow(icon: "scalemass", title: "Váha", subtitle: "\(weight)")
                 }
 
-                if let note = item.subjectNote?.nonBlank {
-                    DetailTextSection(icon: "info.circle.fill", title: "Poznámka k předmětu", text: note)
+                if let dateStr = mark.markDate {
+                    InfoRow(icon: "calendar", title: "Datum", subtitle: BakiDate.formatCzechDate(dateStr))
+                }
+
+                if let average = item.averageText?.nonBlank {
+                    InfoRow(icon: "chart.line.uptrend.xyaxis", title: "Průměr předmětu", subtitle: average)
+                }
+
+                if let rank = mark.classRankText?.nonBlank {
+                    InfoRow(icon: "person.3", title: "Pořadí ve třídě", subtitle: rank)
                 }
             }
-            .padding(.horizontal, 4)
-            .padding(.bottom, 12)
+
+            if let theme = mark.theme?.nonBlank {
+                DetailTextSection(icon: "text.book.closed", title: "Téma", text: theme)
+            }
+
+            if let note = item.subjectNote?.nonBlank {
+                DetailTextSection(icon: "info.circle", title: "Poznámka k předmětu", text: note)
+            }
         }
+        .sectionBackground(.marks)
     }
 }

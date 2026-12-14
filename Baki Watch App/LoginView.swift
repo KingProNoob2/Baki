@@ -39,7 +39,7 @@ struct SchoolSelectScreen: View {
                         Label("Vybrat školu", systemImage: "building.columns")
                     }
                 }
-                .tint(.blue)
+                .tint(BakiPalette.blue)
                 .buttonBorderShape(selectedSchool == nil ? .capsule : .roundedRectangle(radius: 14))
 
                 TextField("Nebo zadejte URL", text: $baseURL)
@@ -56,7 +56,7 @@ struct SchoolSelectScreen: View {
                         showLogin = true
                     }
                 }
-                .tint(.blue)
+                .tint(BakiPalette.blue)
                 .disabled(effectiveURL.isEmpty)
             }
             .padding(.horizontal)
@@ -105,19 +105,19 @@ struct LoginView: View {
                 }
 
                 TextField("Uživatelské jméno", text: $username)
-                    .tint(.blue)
+                    .tint(BakiPalette.blue)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
 
                 SecureField("Heslo", text: $password)
-                    .tint(.blue)
+                    .tint(BakiPalette.blue)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
 
                 if let errorMessage = errorMessage {
                     Text(errorMessage)
                         .font(.caption2)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(BakiPalette.red)
                         .multilineTextAlignment(.center)
                         .padding(.vertical, 2)
                 }
@@ -133,12 +133,12 @@ struct LoginView: View {
                         Text("Přihlásit se")
                     }
                 }
-                .tint(.blue)
+                .tint(BakiPalette.blue)
                 .disabled(isLoggingIn)
             }
             .padding(.horizontal)
         }
-        .navigationTitle("Přihlášení")
+        .screenTitle("Přihlášení")
     }
 
     private func login() async {

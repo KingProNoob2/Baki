@@ -41,7 +41,7 @@ struct RootView<Main: View>: View {
             case .signIn(let accountID):
                 NavigationStack {
                     LoginScreen(
-                        prefill: accountID.flatMap(AccountStore.account(id:)),
+                        prefill: accountID.flatMap { AccountStore.account(id: $0) },
                         onCancel: hasOtherAccounts(than: accountID) ? { cancelSignIn(for: accountID) } : nil
                     )
                 }

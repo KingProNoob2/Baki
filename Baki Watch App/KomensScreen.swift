@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Komens and the noticeboard in one list, each message tagged with where it came from.
+/// Komens messages and noticeboard items in one list, newest first, with the system search field.
 struct KomensScreen: View {
     private struct Entry: Identifiable {
         var message: KomensMessage
@@ -47,112 +47,31 @@ struct KomensScreen: View {
     var body: some View {
         Group {
             if entries.isEmpty && (!loaded || isLoading) {
-                MessagesSkeleton()
+                SkeletonList()
             } else if entries.isEmpty && loadFailed {
                 WatchErrorView(message: "Zprávy se nepodařilo načíst") {
                     Task { await loadMessages() }
                 }
             } else if entries.isEmpty {
-                Text("Žádné zprávy")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if !trimmedQuery.isEmpty && filteredEntries.isEmpty {
-                VStack(spacing: 6) {
-                    Spacer(minLength: 4)
-
-                    Image(systemName: "magnifyingglass")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-
-                    Text("Nic nenalezeno")
-                        .font(.headline)
-
-                    Text("„\(trimmedQuery)“")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 8)
-
-                    Button("Zrušit hledání") {
-                        withAnimation {
-                            searchText = ""
-                        }
-                    }
-                    .controlSize(.small)
-                }
-                .padding(.top, 55)
-                .padding(.horizontal, 12)
-                .padding(.bottom, 8)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                StateView(systemImage: WatchSection.messages.systemImage, message: "Žádné zprávy")
             } else {
-                List {
-                    if !trimmedQuery.isEmpty {
-                        Section {
-                            ForEach(filteredEntries) { entry in
-                                entryLink(entry)
-                            }
-                        } header: {
-                            HStack(spacing: 6) {
-                                TextFieldLink(prompt: Text("Hledat zprávy")) {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "magnifyingglass")
-                                        Text(trimmedQuery)
-                                            .lineLimit(1)
-                                    }
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                } onSubmit: { text in
-                                    withAnimation {
-                                        searchText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    }
-                                }
-                                .buttonStyle(.plain)
-
-                                Spacer()
-
-                                Button {
-                                    withAnimation {
-                                        searchText = ""
-                                    }
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Zrušit hledání")
-                            }
-                            .padding(.horizontal, 2)
-                            .padding(.bottom, 2)
-                            .textCase(nil)
-                        }
-                    } else {
-                        ForEach(filteredEntries) { entry in
-                            entryLink(entry)
-                        }
+                List(filteredEntries) { entry in
+                    NavigationLink {
+                        MessageDetailView(message: entry.message)
+                            .onAppear { markAsRead(entry) }
+                    } label: {
+                        messageRow(entry)
                     }
                 }
-                .padding(.top, 60)
-            }
-        }
-        .bakiHeader("Komens")
-        .toolbar {
-            if !entries.isEmpty || !trimmedQuery.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
-                    TextFieldLink(prompt: Text("Hledat zprávy")) {
-                        Image(systemName: "magnifyingglass")
-                    } onSubmit: { text in
-                        withAnimation {
-                            searchText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        }
+                .overlay {
+                    if filteredEntries.isEmpty {
+                        StateView(systemImage: "magnifyingglass", message: "Nic nenalezeno")
                     }
-                    .tint(trimmedQuery.isEmpty ? nil : .blue)
-                    .accessibilityLabel("Hledat zprávy")
                 }
+                .searchable(text: $searchText, prompt: "Hledat zprávy")
             }
         }
+        .sectionScreen(.messages)
         .task {
             await loadMessages()
         }
@@ -161,53 +80,27 @@ struct KomensScreen: View {
         }
     }
 
-    private func entryLink(_ entry: Entry) -> some View {
-        NavigationLink {
-            MessageDetailView(message: entry.message)
-                .onAppear { markAsRead(entry) }
-        } label: {
-            messageRow(entry)
-        }
-    }
-
     private func messageRow(_ entry: Entry) -> some View {
         let message = entry.message
-        let tint: Color = entry.isNotice ? .orange : .blue
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
-                if let sender = message.senderName {
-                    Text(sender)
-                        .font(.headline)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 2)
-                Text(entry.isNotice ? "Nástěnka" : "Komens")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(tint)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(tint.opacity(0.2), in: Capsule())
+        return BakiRow(
+            message.senderName ?? (entry.isNotice ? "Nástěnka" : "Zpráva"),
+            subtitle: message.title?.nonBlank,
+            detail: message.effectiveDateString.map { BakiDate.formatDisplayDate($0) },
+            subtitleColor: .primary,
+            leading: {
                 if message.isUnread {
-                    Circle()
-                        .fill(Color.blue)
-                        .frame(width: 8, height: 8)
+                    AttentionDot(label: "Nepřečtená")
+                }
+            },
+            trailing: {
+                if entry.isNotice {
+                    Image(systemName: "pin.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Nástěnka")
                 }
             }
-
-            if let title = message.title?.nonBlank {
-                Text(title)
-                    .font(.subheadline)
-                    .lineLimit(1)
-            }
-
-            if let dateStr = message.effectiveDateString {
-                Text(BakiDate.formatDisplayDate(dateStr))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-        }
+        )
     }
 
     private func markAsRead(_ entry: Entry) {
@@ -237,38 +130,6 @@ struct KomensScreen: View {
     }
 }
 
-struct MessagesSkeleton: View {
-    var body: some View {
-        List {
-            ForEach(0..<4, id: \.self) { _ in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 4) {
-                        Text("Mgr. Jan Novák")
-                            .font(.headline)
-                            .lineLimit(1)
-                        Spacer(minLength: 2)
-                        Text("Komens")
-                            .font(.system(size: 10, weight: .semibold))
-                            .fixedSize()
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.blue.opacity(0.2), in: Capsule())
-                    }
-
-                    Text("Informace k organizaci výuky")
-                        .font(.subheadline)
-                        .lineLimit(1)
-
-                    Text("7. 10. 2026")
-                        .font(.caption2)
-                }
-            }
-        }
-        .padding(.top, 60)
-        .skeletonPulse()
-    }
-}
-
 struct MessageDetailView: View {
     let message: KomensMessage
 
@@ -281,42 +142,46 @@ struct MessageDetailView: View {
         let plainText = message.plainText
         let markdownText = breakSentences(cleanHTML(message.text ?? "", preserveLinks: true))
 
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                VStack(alignment: .leading, spacing: 6) {
-                    if let title = message.title?.nonBlank {
-                        Text(title)
-                            .font(.headline)
-                            .bold()
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    if let sender = message.senderName {
-                        HStack(spacing: 5) {
-                            Image(systemName: "person.circle.fill")
-                                .foregroundStyle(.blue)
-                            Text(sender)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-
-                    if let dateStr = message.effectiveDateString {
-                        HStack(spacing: 5) {
-                            Image(systemName: "calendar")
-                                .foregroundStyle(.secondary)
-                            Text(BakiDate.formatDisplayDate(dateStr))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+        // Two pages, one under the other: who and when, then the message. The first is a fixed
+        // page, so the Digital Crown goes straight on to the second.
+        TabView {
+            VStack(alignment: .leading, spacing: 6) {
+                if let title = message.title?.nonBlank {
+                    // Up to three lines, and its full height first: on a fixed page the title
+                    // would otherwise be the one to give way when the page runs short.
+                    Text(title)
+                        .font(.headline)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.bottom, 4)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
 
-                Divider()
+                if let sender = message.senderName?.nonBlank {
+                    Label(sender, systemImage: "person")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
 
-                if !plainText.isEmpty {
+                if let dateStr = message.effectiveDateString {
+                    Label(BakiDate.formatDisplayDate(dateStr), systemImage: "calendar")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                if plainText.isEmpty {
+                    Text("Zpráva nemá žádný text")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .italic()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(.horizontal, 4)
+
+            if !plainText.isEmpty {
+                ScrollView {
                     Text((try? AttributedString(
                         markdown: markdownText,
                         options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
@@ -324,16 +189,14 @@ struct MessageDetailView: View {
                         .font(.body)
                         .lineSpacing(3)
                         .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    Text("Zpráva nemá žádný text")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .italic()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 4)
+                        .padding(.bottom, 12)
                 }
             }
-            .padding(.horizontal, 4)
-            .padding(.bottom, 12)
         }
+        .tabViewStyle(.verticalPage)
+        .sectionBackground(.messages)
         .environment(\.openURL, OpenURLAction { url in
             guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
                 return .systemAction

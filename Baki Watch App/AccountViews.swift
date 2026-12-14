@@ -1,60 +1,41 @@
 import SwiftUI
 
-/// An account in the style of the app's other lists: name as the headline, school below, and a small
-/// tinted capsule for the open account or one that has to sign in again (like Komens' source tags).
+/// An account in the style of the app's other lists: the full name as the headline, the school (or
+/// a sign-in prompt) below, and a checkmark on the open account, like the system's own pickers.
 struct AccountRowLabel: View {
     let account: Account
     var isActive = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(account.title)
                     .font(.headline)
+                    .lineLimit(2)
+                Text(account.needsSignIn ? "Přihlaste se znovu" : account.schoolHost)
+                    .font(.caption2)
+                    .foregroundStyle(account.needsSignIn ? BakiStatus.changed : Color.secondary)
                     .lineLimit(1)
-                Spacer(minLength: 2)
-                if account.needsSignIn {
-                    tag("Přihlásit", tint: .orange)
-                } else if isActive {
-                    tag("Otevřený", tint: .blue)
-                }
+                    .truncationMode(.middle)
             }
-            Text(account.schoolHost)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if isActive {
+                Image(systemName: "checkmark")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(BakiPalette.blue)
+                    .accessibilityLabel("Otevřený")
+            }
         }
         .padding(.vertical, 2)
     }
-
-    private func tag(_ text: String, tint: Color) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(tint)
-            .lineLimit(1)
-            .fixedSize()
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .background(tint.opacity(0.2), in: Capsule())
-    }
 }
 
-/// "Přidat účet" as the app's quiet footnote action (like "Obnovit" or "Odhlásit se"), below a list.
+/// "Přidat účet" as a full row at the end of an accounts list.
 private struct AddAccountRow: View {
     var body: some View {
         Button(action: addAccount) {
-            HStack(spacing: 5) {
-                Image(systemName: "plus")
-                Text("Přidat účet")
-            }
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity)
+            Label("Přidat účet", systemImage: "plus")
         }
-        .buttonStyle(.plain)
-        .listRowBackground(Color.clear)
-        .padding(.top, 4)
     }
 }
 
@@ -72,21 +53,26 @@ struct AccountPickerScreen: View {
 
     var body: some View {
         List {
-            ForEach(accounts) { account in
-                Button {
-                    openAccount(account.id)
-                } label: {
-                    AccountRowLabel(account: account)
+            Section {
+                ForEach(accounts) { account in
+                    Button {
+                        openAccount(account.id)
+                    } label: {
+                        AccountRowLabel(account: account)
+                    }
                 }
             }
-            AddAccountRow()
+
+            Section {
+                AddAccountRow()
+            }
         }
-        .padding(.top, 60)
-        .bakiHeader("Účty")
+        .screenTitle("Účty")
+        .navigationBarTitleDisplayMode(.large)
     }
 }
 
-/// The accounts on the watch, from the menu: switch to one, add one, or remove one.
+/// The accounts on the watch, from home's toolbar: switch to one, add one, or remove one.
 struct AccountsScreen: View {
     @State private var accounts = AccountStore.accounts
     @State private var activeID = AccountStore.activeAccountID
@@ -113,12 +99,14 @@ struct AccountsScreen: View {
                 }
             } footer: {
                 Text("Přejetím doleva účet odeberete.")
-                    .padding(.top, 2)
             }
-            AddAccountRow()
+
+            Section {
+                AddAccountRow()
+            }
         }
-        .padding(.top, 60)
-        .bakiHeader("Účty")
+        .screenTitle("Účty")
+        .navigationBarTitleDisplayMode(.large)
         .confirmationDialog(
             "Odebrat účet \(accountToRemove?.title ?? "")?",
             isPresented: Binding(get: { accountToRemove != nil }, set: { if !$0 { accountToRemove = nil } }),

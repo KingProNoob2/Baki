@@ -90,7 +90,7 @@ enum AccountStore {
         return id
     }
 
-    static var activeAccount: Account? { activeAccountID.flatMap(account(id:)) }
+    static var activeAccount: Account? { activeAccountID.flatMap { account(id: $0) } }
 
     static func setActive(_ id: String?) {
         guard id != activeAccountID else { return }
